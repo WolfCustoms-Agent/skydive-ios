@@ -31,10 +31,7 @@ rejected(["type":"computer.scroll","dy":0])
 rejected(["type":"computer.scroll","dy":Double.infinity])
 rejected(["type":"computer.scroll","dx":Double.nan])
 let ink: [String:Any] = ["type":"computer.ink","tool":"text1","text":"  Meet at 3.  "]
-precondition(QuickLaunch.clock.pairedTarget == 1 && QuickLaunch.spotify.pairedTarget == 2)
-precondition(QuickLaunch.maps.pairedTarget == 3 && QuickLaunch.routine.pairedTarget == nil)
-for app in QuickLaunch.allCases {
-    let key = app.rawValue.uppercased()
+for (key,app) in [("F1", QuickLaunch.clock), ("F2", .spotify), ("F3", .maps), ("F4", .routine)] {
     let cmd: [String:Any] = ["type":"computer.press","key":key]
     precondition(QuickLaunch.parse(cmd) == app)
     precondition(!app.permitted(disabled:true,routineEnabled:true,outside:false,attempted:[]))
@@ -64,7 +61,22 @@ for (name,app) in [("spotify",QuickLaunch.spotify),("clock",.clock),("maps",.map
     precondition(QuickLaunch.parse(["type":"computer.text","text":name]) == nil)
     rejected(cmd)
 }
-for invalid in ["[[skydive:routine]]","[[skydive:clock]] trailing","[[skydive:shortcuts://]]"] {
+for name in ["Messages", "A Test App", "WeChat 微信", "TV+", "One: Two"] {
+    let token = "[[skydive:open:\(name)]]"
+    let cmd: [String:Any] = ["type":"computer.text","text":token]
+    let app = QuickLaunch.installed(name)
+    precondition(QuickLaunch.parse(cmd) == app && app.usesAppList)
+    precondition(app.permitted(disabled:false,routineEnabled:false,outside:true,attempted:[]))
+    precondition(!app.permitted(disabled:true,routineEnabled:false,outside:false,attempted:[]))
+    precondition(QuickLaunch.parse(["type":"computer.ink","text":token]) == nil)
+    precondition(QuickLaunch.parse(["type":"computer.text","text":token,"modifiers":["cmd"]]) == nil)
+    precondition(QuickLaunch.parse(["type":"computer.text","text":name]) == nil)
+    rejected(cmd)
+}
+for invalid in ["[[skydive:routine]]","[[skydive:clock]] trailing","[[skydive:shortcuts://]]",
+                "[[skydive:open: ]]","[[skydive:open:Messages]] trailing","[[skydive:open:Mail\u{0}Other]]",
+                "[[skydive:open:Mail]][[skydive:open:Maps]]","[[skydive:open:https://example.org]]",
+                "[[skydive:open:\(String(repeating:"x",count:513))]]"] {
     let cmd = ["type":"computer.text","text":invalid]
     precondition(QuickLaunch.parse(cmd) == nil)
     rejected(cmd)
