@@ -227,6 +227,61 @@ struct NavigationFeedback {
     }
 }
 
+// Draft controls are separate from normal typing, keyboard shortcuts and replies.
+// Validate the entire payload before the first character reaches the phone.
+enum DraftInput: Equatable {
+    case write([PhoneAction]), select, backspace
+
+    static func parse(_ body: [String:Any]) throws -> Self? {
+        let invalid = GlideError("Unsupported draft edit.")
+        let kind = body["type"] as? String
+        if kind == "computer.press", (body["key"] as? String)?.lowercased() == "backspace" {
+            guard body["character"] == nil, body["keys"] == nil, body["text"] == nil,
+                  body["count"] == nil || body["count"] as? Int == 1,
+                  body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true
+            else { throw invalid }
+            return .backspace
+        }
+        guard kind == "computer.text", let text = body["text"] as? String else { return nil }
+        let prefix = "[[skydive:draft:"
+        guard text.hasPrefix(prefix) || text == "[[skydive:select-draft]]" else { return nil }
+        guard body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true,
+              body["key"] == nil, body["keys"] == nil, body["character"] == nil else { throw invalid }
+        if text == "[[skydive:select-draft]]" { return .select }
+        guard text.hasSuffix("]]") else { throw invalid }
+        let value = String(text.dropFirst(prefix.count).dropLast(2))
+            .replacingOccurrences(of:"’",with:"'").replacingOccurrences(of:"‘",with:"'")
+            .replacingOccurrences(of:"“",with:"\"").replacingOccurrences(of:"”",with:"\"")
+        guard (1...160).contains(value.utf8.count), !value.trimmingCharacters(in:.whitespaces).isEmpty,
+              !value.contains("[["), !value.contains("]]"), value.utf8.allSatisfy({ (32...126).contains($0) })
+        else { throw invalid }
+        let bytes = Array(value.utf8)
+        let parts = stride(from:0,to:bytes.count,by:32).map { start in
+            PhoneAction.typeText(String(decoding:bytes[start..<min(start+32,bytes.count)],as:UTF8.self))
+        }
+        guard parts.allSatisfy({ $0.inputValidationError == nil }) else { throw invalid }
+        return .write(parts)
+    }
+}
+
+// No text, identifiers of recipients or screenshots are kept. Only a successful
+// draft write can arm a selection, and a fresh, separate command must follow it.
+struct DraftEditWindow {
+    private var state: (transition: UUID, selected: Bool, until: Double)?
+
+    mutating func completed(transition: UUID, selected: Bool, now: Double) {
+        state = (transition,selected,now + (selected ? 8 : 45))
+    }
+
+    mutating func accept(_ input: DraftInput?, kind: String?, transition: UUID, now: Double) -> Bool {
+        if kind == "computer.inspect" || kind == "computer.wait" || kind == "computer.sleep" { return true }
+        defer { state = nil }
+        guard input == .select || input == .backspace else { return true }
+        guard let state, transition == state.transition, now <= state.until else { return false }
+        return state.selected == (input == .backspace)
+    }
+}
+
 // Only a complete command can request an installed app by display name.
 // The paired service supplies the bundle identifier locally.
 enum QuickLaunch: Hashable {

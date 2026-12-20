@@ -189,6 +189,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var contactTimeout: Task<Void,Never>?
     private var scrollInFlight = false
     private var feedback = NavigationFeedback()
+    @ObservationIgnored private var refresh = ScreenRefresh()
+    @ObservationIgnored private var edits = DraftEditWindow()
     private var contactStart = 0.0
     private var lastMovement = 0.0
     private var touching = false
@@ -456,6 +458,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         cursor = GlideCursor(width:720,height:2*Int((360*originalSize.height/originalSize.width).rounded()))
         let id = generation
         feedback = NavigationFeedback()
+        edits = DraftEditWindow()
+        refresh = ScreenRefresh()
+        refresh.saveIdleFrames = !UserDefaults.standard.bool(forKey:"screen.alwaysRefresh")
+        refresh.wake(Date())
         diagnostics.start(at:origin,tappedAt:tappedAt)
         usageAccount = account
         diagnostics.measureStart(meter)
@@ -557,6 +563,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         pump = Task {
             var processed = Date.distantPast
             var pacing = ScreenPacing()
+            var voice = VoiceMeter()
             var wait = ControlWait()
             for await _ in signals {
                 guard !Task.isCancelled else { return }
@@ -602,14 +609,19 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     let stamp = f.metadata.receivedAt
                     let prior = model.previousFrameTime
                     guard !scrollInFlight, feedback.canSample(previous:prior,frame:stamp) else { continue }
+                    if refresh.saveIdleFrames, let capture,
+                       voice.sample(capture.waveformSnapshot).contains(where:{ $0 >= 3 }) {
+                        refresh.wake(stamp)
+                    }
+                    let forceRefresh = refresh.needsUpdate(at:stamp,sent:frameTime)
                     let urgent = feedback.pending != nil || touching || frameTime <= max(lastAction,shareAfter)
+                        || refresh.needsWakeFrame(since:frameTime)
                     guard pacing.shouldRender(stamp,urgent:urgent) else { continue }
                     let started = ProcessInfo.processInfo.systemUptime
                     let before = transition
-                    // Always submit the first new frame after input, during a drag,
-                    // or after one second of an unchanged screen.
+                    // Always submit the first new frame after input and during a drag.
                     let compare = feedback.pending == nil && !touching && frameTime > max(lastAction,shareAfter)
-                        && stamp.timeIntervalSince(frameTime) < 1
+                        && !forceRefresh
                     let pending = feedback.pending
                     let scroll = feedback.vertical ? pending : nil
                     let result = await renderer.prepare(f.image,time:stamp,compareWith:compare ? frameTime : nil,
@@ -741,7 +753,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             return
         }
         switch event["type"] as? String {
-        case "computer.safety.started": cancelContact(); checking = true; return
+        case "computer.safety.started": edits = DraftEditWindow(); cancelContact(); checking = true; return
         case "computer.safety.finished":
             guard event["outcome"] as? String != "blocked" else { failure = .safetyBlocked; throw GlideError("OpenAI blocked the action.") }
             checking = false; return
@@ -837,15 +849,21 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 }
                 // The server can batch a tap and subsequent typing. Give the next
                 // frame time to arrive instead of rejecting all but the first input.
+                let requested = Date()
+                refresh.wake(requested)
+                let threshold = max(lastAction,shareAfter,requested.addingTimeInterval(-1))
                 let until = ContinuousClock.now.advanced(by:.milliseconds(1200))
                 try await frameGate.wait(until:until) {
-                    frameTime <= max(lastAction,shareAfter) && transition == current
+                    frameTime <= threshold && transition == current
                 }
                 diagnostics.frameWait(since:began)
                 issue = transition != current ? .screenChanged : (!model.inputReady ? .inputUnavailable : .frameTimeout)
                 guard transition == current, streaming, leftApp == model.backgrounded,
-                      frameTime > max(lastAction,shareAfter) else { throw GlideError("Screen changed.") }
+                      frameTime > threshold else { throw GlideError("Screen changed.") }
                 issue = actionKind == .unknown ? .unsupported : .invalidAction
+                let draft = try DraftInput.parse(body)
+                guard edits.accept(draft,kind:kind,transition:current,now:ProcessInfo.processInfo.systemUptime)
+                    else { throw GlideError("Draft edit expired.") }
                 let verticalDrag = cursor.isVerticalDrag
                 if kind == "computer.wait" || kind == "computer.sleep" {
                     let seconds = (body["duration"] ?? body["seconds"]) as? Double ?? ((body["ms"] as? Double ?? 250) / 1000)
@@ -949,6 +967,47 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     shareAfter = lastAction.addingTimeInterval(0.35)
                     frameTime = .distantPast
                     cursor = GlideCursor(width:cursor.width,height:cursor.height)
+                } else if let draft {
+                    issue = checking ? .safetyCheck : .inputUnavailable
+                    guard let device else { throw GlideError("Input unavailable.") }
+                    let validInput = {
+                        self.transition == current && self.streaming && !self.checking && !self.touching &&
+                        self.leftApp && model.backgrounded && model.inputReady &&
+                        model.session?.id == device.id && self.frameTime > self.lastAction &&
+                        Date().timeIntervalSince(self.frameTime) < 1.5 && model.latestFrame.map(self.valid) == true
+                    }
+                    try Task.checkCancellation()
+                    guard validInput() else { throw GlideError("Draft input unavailable.") }
+                    issue = .deliveryFailed
+                    switch draft {
+                    case .write(let parts):
+                        let size = originalSize
+                        for part in parts {
+                            guard validInput() else { throw GlideError("Draft context changed.") }
+                            try await PhoneInputDelivery.deliver(part,contextIsValid:validInput,send:{ event in
+                                try await device.command(CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
+                            },sleep:{ delay in try await Task.sleep(for:.seconds(delay * 0.65)) })
+                            lastAction = Date()
+                            refresh.wake(lastAction)
+                            try await frameGate.wait(until:ContinuousClock.now.advanced(by:.milliseconds(1200))) {
+                                frameTime <= lastAction && transition == current && streaming
+                            }
+                            guard validInput() else { throw GlideError("Draft view unavailable.") }
+                        }
+                    case .select:
+                        try await device.command(.keyTap(.character("a"),modifiers:.command))
+                    case .backspace:
+                        try await device.command(.keyTap(.delete,modifiers:[]))
+                    }
+                    try Task.checkCancellation()
+                    guard transition == current, streaming, !checking else { throw GlideError("Draft cancelled.") }
+                    if draft != .backspace {
+                        edits.completed(transition:current,selected:draft == .select,now:ProcessInfo.processInfo.systemUptime)
+                    }
+                    // Require a new image and a new command before changing a selection.
+                    inputs += 1
+                    lastAction = Date()
+                    navigated = true
                 } else if let action = try cursor.decode(body) {
                     issue = checking ? .safetyCheck : .inputUnavailable
                     guard !checking, let device, frameTime > lastAction else { throw GlideError("Input unavailable.") }
@@ -1008,6 +1067,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 }
             } catch {
                 try Task.checkCancellation()
+                edits = DraftEditWindow()
                 cancelContact()
                 if let delivery = error as? PhoneInputDelivery.Failure {
                     switch delivery {

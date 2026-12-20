@@ -339,6 +339,7 @@ private struct SkydiveSettings: View {
     @AppStorage("skydive.shareConsent.v2") private var consent = false
     @AppStorage("launch.disabled") private var launchDisabled = false
     @AppStorage("launch.alarmRoutine") private var alarmRoutine = false
+    @AppStorage("screen.alwaysRefresh") private var alwaysRefresh = false
     @State private var checkingPhone = false
     @State private var screenCheck = ""
     @State private var confirmSignOut = false
@@ -390,6 +391,11 @@ private struct SkydiveSettings: View {
                     Button { destination = .usage } label: {
                         Label("Usage & history",systemImage:"chart.bar")
                     }
+                }
+                Section {
+                    Toggle("Reduce idle screen updates",isOn:Binding(get:{ !alwaysRefresh },set:{ alwaysRefresh = !$0 }))
+                } footer: {
+                    Text("From the next session, resend an unchanged screen less often while quiet. Screen and microphone sharing stay on. Pause to stop sharing.")
                 }
                 Section {
                     Toggle("Open apps directly",isOn:Binding(get:{ !launchDisabled },set:{ launchDisabled = !$0 }))
@@ -568,6 +574,7 @@ private struct RunDetails: View {
                             LabeledContent("Waiting for frames",value:"\(perf.frameWaitMs) ms")
                             LabeledContent("Wait commands",value:String(format:"%.2f s",Double(perf.sleepMs)/1000))
                             LabeledContent("Average frame processing",value:"\(perf.renderMs/max(1,perf.rendered)) ms")
+                            LabeledContent("Screen frames submitted",value:String(run.frames))
                             LabeledContent("Duplicate frames skipped",value:String(perf.skipped))
                         } header: { Text("Performance") }
                         footer: { Text("Frame processing includes resizing and duplicate checks. Input timing excludes startup and the final voice reply.") }

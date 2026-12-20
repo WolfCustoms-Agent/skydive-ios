@@ -2,6 +2,26 @@ import CoreGraphics
 import CoreVideo
 import Foundation
 
+// Control only when an unchanged screen must be sent again. Still inspect
+// incoming frames at normal speed, and keep the actual send time for safety.
+struct ScreenRefresh {
+    var saveIdleFrames = true
+    private var activeUntil = Date.distantPast
+    private var awakened = Date.distantPast
+
+    mutating func wake(_ time: Date) {
+        if saveIdleFrames && time > activeUntil { awakened = time }
+        activeUntil = max(activeUntil,time.addingTimeInterval(3))
+    }
+
+    func needsWakeFrame(since sent: Date) -> Bool { awakened > sent }
+
+    func needsUpdate(at time: Date, sent: Date) -> Bool {
+        let interval: TimeInterval = saveIdleFrames && time > activeUntil ? 5 : 1
+        return needsWakeFrame(since:sent) || time.timeIntervalSince(sent) >= interval
+    }
+}
+
 // Pace only the outgoing stream. A pending action or a new sharing
 // boundary always takes priority over idle throttling.
 struct ScreenPacing {
