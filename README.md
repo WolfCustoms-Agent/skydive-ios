@@ -92,7 +92,7 @@ On the phone, enable Developer Mode and prepare the developer services as descri
 
 ## Opening apps
 
-Try “Open Spotify”, “Open Clock” or “Open Apple Maps”. Skydive keeps one app-service connection per paired session and handles launches alongside screenshot capture. It doesn’t terminate running apps or pass arguments. If the app service is unavailable, Skydive can still use Home or Search. Check the destination since a successful request doesn’t guarantee the app came to the front.
+With **Open apps directly** enabled, try “Open Messages” or say the name of an installed app as it appears on your iPhone. Skydive checks names on the paired phone when you ask, so newly installed apps work without a rebuild. Direct lookup skips hidden apps, internal apps and App Clips. If there’s no unique match or the paired service is unavailable, Skydive can use Home or Search. It doesn’t terminate apps or pass launch arguments. Check which app came to the front before continuing.
 
 Use **Settings → Open apps directly** to turn this feature on or off. **Usage & history** separates time waiting for a launch request to be picked up, time spent in the app service and time waiting for the next screen.
 
