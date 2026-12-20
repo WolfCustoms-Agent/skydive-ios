@@ -915,7 +915,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     serviceMs = launcher.serviceMs
                     try Task.checkCancellation()
                     guard sessionID == generation, streaming else { throw GlideError("Session changed.") }
-                    if path.blocksRepeat || launch == .routine { failedLaunches.insert(launch) }
+                    // A later spoken request can retry a name after a transient failure.
+                    if launch == .routine || (path.blocksRepeat && !launch.usesAppList) {
+                        failedLaunches.insert(launch)
+                    }
                     issue = .deliveryFailed
                     guard opened || path.needsVerification else { throw GlideError("Use visual navigation.") }
                     // A timed-out request may still have foregrounded the app.

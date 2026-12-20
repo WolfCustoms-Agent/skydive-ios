@@ -398,7 +398,7 @@ private struct SkydiveSettings: View {
                     if alarmRoutine && !launchDisabled {
                         Text("Say “Run my alarm shortcut” to run your saved Skydive Alarms shortcut once per session. Only enable this if you trust its actions.")
                     } else if !launchDisabled {
-                        Text("Clock, Spotify and Maps can open without Search. The optional alarm routine requires a trusted shortcut named Skydive Alarms.")
+                        Text("Say “Open Messages” or name another installed app. Skydive matches names on this iPhone and can use Search if needed.")
                     }
                 }
                 ReplyPreferences()

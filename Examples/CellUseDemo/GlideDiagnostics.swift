@@ -23,7 +23,7 @@ struct GlideReport: Codable, Sendable {
         var blocksRepeat: Bool { self == .serviceUnavailable || self == .launchRejected }
         var needsVerification: Bool { self == .launchTimeout || self == .launchExpired || self == .launchRejected }
         case alarmShortcut
-        case paired, serviceUnavailable, launchRejected, launchTimeout, launchExpired
+        case paired, serviceUnavailable, launchRejected, launchTimeout, launchExpired, noAppMatch
         case foreground, background, foregroundUnknown, backgroundUnknown
         case foregroundUniversal, backgroundUniversal
         var label: String {
@@ -34,6 +34,7 @@ struct GlideReport: Codable, Sendable {
             case .launchRejected: "App service declined or couldn’t confirm the launch"
             case .launchTimeout: "App service timed out"
             case .launchExpired: "Launch request expired"
+            case .noAppMatch: "No unique installed app matched"
             case .foreground: "Foreground · registered link"
             case .background: "Background · registered link"
             case .foregroundUnknown: "Foreground · unrecognized link"

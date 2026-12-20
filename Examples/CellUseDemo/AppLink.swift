@@ -16,12 +16,17 @@ import UIKit
         serviceMs = nil
         try Task.checkCancellation()
         guard valid() else { throw GlideError("Launch cancelled.") }
-        guard let target = app.pairedTarget else {
+        guard app == .routine || skydive_launch_available() else { return (false,.serviceUnavailable) }
+        let id: UInt64
+        switch app {
+        case .clock: id = skydive_launch_begin(1)
+        case .spotify: id = skydive_launch_begin(2)
+        case .maps: id = skydive_launch_begin(3)
+        case .installed(let name): id = name.withCString { skydive_launch_named($0) }
+        case .routine:
             guard UIApplication.shared.applicationState == .active else { return (false,.launchExpired) }
             return (await UIApplication.shared.open(QuickLaunch.routineURL,options:[:]),.alarmShortcut)
         }
-        guard skydive_launch_available() else { return (false,.serviceUnavailable) }
-        let id = skydive_launch_begin(target)
         guard id != 0 else { return (false,.launchExpired) }
         pendingLaunch = id
         defer {
@@ -33,7 +38,8 @@ import UIKit
                 cancelLaunch()
             }
         }
-        let deadline = ContinuousClock.now.advanced(by:.milliseconds(4000))
+        // A named request needs time for both the app list and the launch.
+        let deadline = ContinuousClock.now.advanced(by:.seconds(app.usesAppList ? 6 : 4))
         while pendingLaunch == id && valid() {
             try Task.checkCancellation()
             switch skydive_launch_poll(id,false) {
@@ -44,6 +50,7 @@ import UIKit
                 guard ContinuousClock.now < deadline else { return (false,.launchTimeout) }
                 try await Task.sleep(for:.milliseconds(10))
             case -4: return (false,.launchTimeout)
+            case -5: return (false,.noAppMatch)
             default: return (false,.launchExpired)
             }
         }
