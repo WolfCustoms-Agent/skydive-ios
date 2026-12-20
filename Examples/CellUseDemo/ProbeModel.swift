@@ -19,7 +19,10 @@ import Vision
 
 @MainActor @Observable
 final class ProbeModel {
-    #if !SKYDIVE_EXTERNAL_VPN
+    #if SKYDIVE_EXTERNAL_VPN
+    private static let phoneControlRoute: ConnectionRoute.Mode = .vpnAdvertisedPort
+    #else
+    private static let phoneControlRoute: ConnectionRoute.Mode = .localVPN
     @ObservationIgnored let localConnection = CellUseTunnelController(
         providerBundleIdentifier: (Bundle.main.bundleIdentifier ?? "com.example.skydive") + ".tunnel")
     #endif
@@ -234,9 +237,9 @@ final class ProbeModel {
         (!extendedRun || (continuedWork.running && ProcessInfo.processInfo.systemUptime - runStartedAt <= 25))
     }
 
-    var routeMode: ConnectionRoute.Mode = .localVPN
+    var routeMode = ProbeModel.phoneControlRoute
     var vpnPeer = "10.7.0.1"
-    private(set) var routeSnapshot = RouteDiagnostics.Snapshot(mode: .localVPN)
+    private(set) var routeSnapshot = RouteDiagnostics.Snapshot(mode: ProbeModel.phoneControlRoute)
     private(set) var routeMessage = "Enable LocalDevVPN, then keep Wi-Fi on for discovery."
     private(set) var applyingRoute = false
 
@@ -317,7 +320,7 @@ final class ProbeModel {
 
     var phoneTunnelReady: Bool {
         #if SKYDIVE_EXTERNAL_VPN
-        guard let route = try? ConnectionRoute(mode: .localVPN, peer: vpnPeer) else { return false }
+        guard let route = try? ConnectionRoute(mode: Self.phoneControlRoute, peer: vpnPeer) else { return false }
         return VPNRouteCheck.status(for: route) == .tunnel
         #else
         return localConnection.status == .connected
@@ -340,7 +343,7 @@ final class ProbeModel {
 
     func prepare() async {
         guard !initialized else { return }
-        routeMode = .localVPN
+        routeMode = Self.phoneControlRoute
         #if !SKYDIVE_EXTERNAL_VPN
         vpnPeer = TunnelConfiguration.standard.deviceAddress
         #endif
