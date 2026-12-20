@@ -970,7 +970,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 } else if let draft {
                     issue = checking ? .safetyCheck : .inputUnavailable
                     guard let device else { throw GlideError("Input unavailable.") }
-                    let validInput = {
+                    let validInput: @MainActor @Sendable () -> Bool = {
                         self.transition == current && self.streaming && !self.checking && !self.touching &&
                         self.leftApp && model.backgrounded && model.inputReady &&
                         model.session?.id == device.id && self.frameTime > self.lastAction &&
