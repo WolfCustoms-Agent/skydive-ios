@@ -46,6 +46,9 @@ struct Frame {
     var initialized = false, backgrounded = false, canStart = true, discoveryActive = false
     var phoneReady:Bool { hasSession && latestFrame?.metadata.orientation == .portrait }
     let localConnection = Tunnel()
+    func connectPhoneTunnel() async throws {
+        try await localConnection.connect(displayName: "Skydive")
+    }
     var devices = [DeviceSummary(id:.init(rawValue:"one"))]
     var opened:String?
     var fail = false
