@@ -1,17 +1,52 @@
 // Only the active paired screenshot session may consume a launch request.
 // No caller-supplied bundle IDs, arguments, environment, or process controls.
 mod quick_launch {
+    use idevice::core_device::AppListEntry;
+    use std::ffi::{CStr, c_char};
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
 
     use tokio::sync::Notify;
     static WAKE: Notify = Notify::const_new();
 
+    #[derive(Clone, Debug, PartialEq)]
+    enum Target {
+        Fixed(&'static str),
+        Installed(String),
+    }
+
+    // Match whole names only. Prefer the exact label if two apps differ by
+    // punctuation, and never pick a winner based on installation order.
+    fn normalized(name: &str) -> String {
+        name.to_lowercase()
+            .replace('+', "plus")
+            .replace('&', "and")
+            .chars()
+            .filter(|&c| !c.is_whitespace() && !matches!(c, '-' | '–' | '—' | '.' | '\'' | '’'))
+            .collect()
+    }
+
+    fn resolve(name: &str, apps: &[AppListEntry]) -> Option<String> {
+        let label = name.trim().to_lowercase();
+        let key = normalized(&label);
+        if key.is_empty() { return None }
+        let visible = apps.iter().filter(|app| {
+            !app.is_hidden && !app.is_internal && !app.is_app_clip && !app.bundle_identifier.is_empty()
+        });
+        let mut exact = visible.clone().filter(|app| app.name.trim().to_lowercase() == label);
+        if let Some(app) = exact.next() {
+            return exact.next().is_none().then(|| app.bundle_identifier.clone());
+        }
+        let mut matches = visible.filter(|app| normalized(&app.name) == key);
+        let app = matches.next()?;
+        matches.next().is_none().then(|| app.bundle_identifier.clone())
+    }
+
     struct Request {
         picked: Option<Instant>,
         finished: Option<Instant>,
         id: u64,
-        bundle: &'static str,
+        target: Target,
         created: Instant,
         status: i32,
     }
@@ -26,7 +61,7 @@ mod quick_launch {
             Some(Self)
         }
 
-        pub(super) fn next(&self) -> Option<(u64, &'static str)> {
+        fn next(&self) -> Option<(u64, Target)> {
             let mut slot = SLOT.lock().ok()?;
             let r = slot.2.as_mut()?;
             if r.status != 0 { return None; }
@@ -36,7 +71,7 @@ mod quick_launch {
             }
             r.picked = Some(Instant::now());
             r.status = 2;
-            Some((r.id, r.bundle))
+            Some((r.id, r.target.clone()))
         }
     }
     impl Drop for Owner {
@@ -57,15 +92,32 @@ mod quick_launch {
             3 => "com.apple.Maps",
             _ => return 0,
         };
+        enqueue(Target::Fixed(bundle))
+    }
+
+    /// # Safety
+    /// The caller must supply a NUL-terminated string valid for this call.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn skydive_launch_named(display_name: *const c_char) -> u64 {
+        if display_name.is_null() { return 0 }
+        // SAFETY: Swift's withCString keeps the buffer alive until we return.
+        let Ok(name) = unsafe { CStr::from_ptr(display_name) }.to_str() else { return 0 };
+        if name.len() > 512 || name.trim().is_empty() || name.chars().any(char::is_control) {
+            return 0;
+        }
+        enqueue(Target::Installed(name.to_owned()))
+    }
+
+    fn enqueue(target: Target) -> u64 {
         let Ok(mut slot) = SLOT.lock() else { return 0 };
         if !slot.0 || slot.2.is_some() { return 0; }
         slot.1 = slot.1.wrapping_add(1).max(1);
-        slot.2 = Some(Request { id: slot.1, bundle, created: Instant::now(), status: 0, picked: None, finished: None });
+        slot.2 = Some(Request { id: slot.1, target, created: Instant::now(), status: 0, picked: None, finished: None });
         WAKE.notify_one();
         slot.1
     }
 
-    /// Zero pending, one accepted, negative unavailable/connection/rejection/timeout.
+    /// Zero pending, one accepted, negative expired/unavailable/rejected/timeout/no match.
     #[unsafe(no_mangle)]
     pub extern "C" fn skydive_launch_poll(id: u64, clear: bool) -> i32 {
         let Ok(mut slot) = SLOT.lock() else { return -1 };
@@ -119,13 +171,39 @@ mod quick_launch {
                     AppServiceClient::connect_rsd(&mut adapter, &mut handshake)).await.ok().and_then(Result::ok);
             }
             WAKE.notified().await;
-            let Some((id, bundle)) = owner.next() else { continue };
+            let Some((id, target)) = owner.next() else { continue };
             let Some(active) = client.as_mut() else {
                 finish(id, -2);
                 continue;
             };
+            let bundle = match target {
+                Target::Fixed(bundle) => bundle.to_owned(),
+                Target::Installed(name) => {
+                    // Refresh on demand so changes to installed apps take effect
+                    // during a session. The inventory never leaves this worker.
+                    let listing = timeout(Duration::from_millis(2000),
+                        active.list_apps(false, true, false, false, true)).await;
+                    let Ok(Ok(apps)) = listing else {
+                        client = None;
+                        finish(id, -2);
+                        continue;
+                    };
+                    let Some(bundle) = resolve(&name, &apps) else {
+                        finish(id, -5);
+                        continue;
+                    };
+                    // Pause, disconnect or cancellation during lookup must not
+                    // dispatch a stale request or consume its replacement.
+                    if !SLOT.lock().is_ok_and(|slot| {
+                        slot.2.as_ref().is_some_and(|r| r.id == id && r.status == 2)
+                    }) {
+                        continue;
+                    }
+                    bundle
+                }
+            };
             let result = timeout(Duration::from_millis(2500),
-                active.launch_application(bundle, &[], false, false, None, None, None)).await;
+                active.launch_application(bundle.as_str(), &[], false, false, None, None, None)).await;
             let status = match result {
                 Ok(Ok(_)) => 1,
                 Ok(Err(_)) => -3,
@@ -147,7 +225,7 @@ mod quick_launch {
         rt.block_on(async {
             let id = skydive_launch_begin(3);
             tokio::time::timeout(Duration::from_millis(50), WAKE.notified()).await.unwrap();
-            assert_eq!(owner.next(), Some((id, "com.apple.Maps")));
+            assert_eq!(owner.next(), Some((id, Target::Fixed("com.apple.Maps"))));
             finish(id, 1);
             assert!(skydive_launch_ms(id, false) >= 0 && skydive_launch_ms(id, true) >= 0);
             skydive_launch_poll(id, true);
@@ -156,13 +234,13 @@ mod quick_launch {
         let first = skydive_launch_begin(1);
         assert_ne!(first, 0);
         assert_eq!(skydive_launch_begin(2), 0);
-        assert_eq!(owner.next(), Some((first, "com.apple.mobiletimer")));
+        assert_eq!(owner.next(), Some((first, Target::Fixed("com.apple.mobiletimer"))));
         assert_eq!(owner.next(), None);
         skydive_launch_poll(first, true);
         let second = skydive_launch_begin(2);
         finish(first, 1);
         assert_eq!(skydive_launch_poll(second, false), 0);
-        assert_eq!(owner.next(), Some((second, "com.spotify.client")));
+        assert_eq!(owner.next(), Some((second, Target::Fixed("com.spotify.client"))));
         finish(second, 1);
         assert_eq!(skydive_launch_poll(second, false), 1);
         drop(owner);
