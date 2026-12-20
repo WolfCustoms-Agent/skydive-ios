@@ -1,0 +1,7 @@
+# Skydive local connection profile for Egern.
+# Keep ordinary traffic direct and use a local route for Skydive.
+vif_hairpin_addresses:
+  - 10.7.0.1
+rules:
+  - default:
+      policy: DIRECT
