@@ -7,6 +7,7 @@ import DeviceHubClient
 import DeviceHubCore
 import DeviceHubMedia
 import Foundation
+import PhoneProbeCore
 @preconcurrency import WebRTC
 
 private struct IncomingEvent: Sendable {
@@ -191,6 +192,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var feedback = NavigationFeedback()
     @ObservationIgnored private var refresh = ScreenRefresh()
     @ObservationIgnored private var edits = DraftEditWindow()
+    @ObservationIgnored private let voicemail = VoicemailCheck()
+    private var voicemailEnabled = false
     private var contactStart = 0.0
     private var lastMovement = 0.0
     private var touching = false
@@ -358,6 +361,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func pause() {
         guard streaming else { return }
+        voicemail.cancel()
         launcher.cancelLaunch()
         transition = UUID()
         cancelContact()
@@ -380,6 +384,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func background(_ value: Bool) {
         guard active, leftApp != value else { return }
+        voicemail.cancel()
         cancelContact()
         leftApp = value
         activity.setBackgrounded(value)
@@ -396,6 +401,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func stop(_ reason: String = "Session ended.", _ end: GlideReport.End = .stopped) {
         guard active else { return }
+        voicemail.cancel()
         launcher.cancelLaunch()
         if let audioObserver { NotificationCenter.default.removeObserver(audioObserver) }
         audioObserver = nil
@@ -533,7 +539,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         try await pc.setLocalDescription(offer)
         for _ in 0..<150 where pc.iceGatheringState != .complete { try await Task.sleep(for:.milliseconds(20)) }
         try Task.checkCancellation()
-        let answer = try await account.answer(pc.localDescription?.sdp ?? offer.sdp,width:cursor.width,height:cursor.height,pairedLaunchAvailable:skydive_launch_available())
+        voicemailEnabled = VoicemailCheck.enabled
+        let answer = try await account.answer(pc.localDescription?.sdp ?? offer.sdp,width:cursor.width,height:cursor.height,
+            pairedLaunchAvailable:skydive_launch_available(),voicemailEnabled:voicemailEnabled)
         try Task.checkCancellation()
         try await pc.setRemoteDescription(RTCSessionDescription(type:.answer,sdp:answer))
         for _ in 0..<750 where data.readyState != .open { try await Task.sleep(for:.milliseconds(20)) }
@@ -753,7 +761,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             return
         }
         switch event["type"] as? String {
-        case "computer.safety.started": edits = DraftEditWindow(); cancelContact(); checking = true; return
+        case "computer.safety.started": edits = DraftEditWindow(); voicemail.invalidate(); cancelContact(); checking = true; return
         case "computer.safety.finished":
             guard event["outcome"] as? String != "blocked" else { failure = .safetyBlocked; throw GlideError("OpenAI blocked the action.") }
             checking = false; return
@@ -777,6 +785,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             ReplyInbox.shared.receive(SavedReply(id:UUID(),date:Date(),note:reply))
         }
         defer { flushReply() }
+        var abandonBatch = false
         for (index,item) in updates.enumerated() {
             try Task.checkCancellation()
             guard let id = item["command_id"] as? String, !id.isEmpty,
@@ -836,11 +845,13 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             var tapped = false
             var navigated = false
             var verticalScroll = false
+            var specificHelp: String?
             var issue: GlideReport.Result = .paused
             let before = inputs
             var receipt: [String:Any] = ["command_id":id,"status":"succeeded"]
             do {
                 let current = transition
+                guard !abandonBatch else { issue = .oldView; throw GlideError("Action cancelled.") }
                 guard streaming, leftApp == model.backgrounded,
                       launch != nil || GlideCursor.permitsCommand(body, outsideApp:leftApp) else { throw GlideError("Screen control paused.") }
                 guard feedback.accepts(arrival:arrival,kind:kind) else {
@@ -862,10 +873,33 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                       frameTime > threshold else { throw GlideError("Screen changed.") }
                 issue = actionKind == .unknown ? .unsupported : .invalidAction
                 let draft = try DraftInput.parse(body)
+                let question = try VoicemailRequest.parse(body,width:cursor.width,height:cursor.height,
+                    transition:current,now:ProcessInfo.processInfo.systemUptime)
+                let cancelling = kind == "computer.text" && body["text"] as? String == "[[skydive:cancel-voicemail]]"
+                // Only cursor movement, observation and the requested single
+                // click may continue a pending confirmation. No drag or key.
+                if voicemail.pending != nil && !cancelling &&
+                    !["computer.click","computer.move","computer.wait","computer.sleep","computer.inspect"].contains(kind ?? "") {
+                    specificHelp = "Voicemail request cancelled. Give the next command again."
+                    throw GlideError("Interrupted voicemail request.")
+                }
                 guard edits.accept(draft,kind:kind,transition:current,now:ProcessInfo.processInfo.systemUptime)
                     else { throw GlideError("Draft edit expired.") }
                 let verticalDrag = cursor.isVerticalDrag
-                if kind == "computer.wait" || kind == "computer.sleep" {
+                if cancelling {
+                    voicemail.cancel()
+                    display(nil)
+                } else if let question {
+                    abandonBatch = true
+                    specificHelp = "Couldn’t start the voice check. Check Speech Recognition and the open voicemail."
+                    guard voicemailEnabled, !checking, leftApp, !touching, cursor.dragStart == nil,
+                          model.inputReady, let device, model.session?.id == device.id,
+                          let f = model.latestFrame, valid(f), let capture, !quietInput,
+                          voicemail.begin(question,audio:capture,screen:f.image) else {
+                        throw GlideError("Could not begin confirmation.")
+                    }
+                    display(SessionNote(.help,"Delete this voicemail? Say “Yes, delete it.”\nThis may be permanent."),arrival:arrival)
+                } else if kind == "computer.wait" || kind == "computer.sleep" {
                     let seconds = (body["duration"] ?? body["seconds"]) as? Double ?? ((body["ms"] as? Double ?? 250) / 1000)
                     try await Task.sleep(for:.seconds(min(2,max(0,seconds))))
                 } else if kind == "computer.inspect" {
@@ -980,7 +1014,22 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     guard validInput() else { throw GlideError("Draft input unavailable.") }
                     issue = .deliveryFailed
                     switch draft {
+                    case .focus:
+                        specificHelp = "Check the recipient. I couldn’t find one empty message box."
+                        guard let f = model.latestFrame, valid(f),
+                              let reference = ScreenMatch.signature(f.image),
+                              let point = try await MessageComposer.locate(in:f.image),
+                              validInput(), let latest = model.latestFrame,
+                              let now = ScreenMatch.signature(latest.image),
+                              ScreenMatch.compare(reference,now).matches else {
+                            throw GlideError("Composer changed or unclear.")
+                        }
+                        let size = originalSize
+                        try await PhoneInputDelivery.deliver(.tap(x:point.x,y:point.y),contextIsValid:validInput,send:{ event in
+                            try await device.command(CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
+                        })
                     case .write(let parts):
+                        specificHelp = "Typing stopped. Check the draft before continuing."
                         let size = originalSize
                         for part in parts {
                             guard validInput() else { throw GlideError("Draft context changed.") }
@@ -1001,7 +1050,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     }
                     try Task.checkCancellation()
                     guard transition == current, streaming, !checking else { throw GlideError("Draft cancelled.") }
-                    if draft != .backspace {
+                    if draft != .backspace && draft != .focus {
                         edits.completed(transition:current,selected:draft == .select,now:ProcessInfo.processInfo.systemUptime)
                     }
                     // Require a new image and a new command before changing a selection.
@@ -1011,7 +1060,25 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                 } else if let action = try cursor.decode(body) {
                     issue = checking ? .safetyCheck : .inputUnavailable
                     guard !checking, let device, frameTime > lastAction else { throw GlideError("Input unavailable.") }
-                    if case let .tap(x,y) = action { tapped = true; tapPoint = CGPoint(x:x,y:y) }
+                    if case let .tap(x,y) = action {
+                        if let target = voicemail.pending {
+                            defer { voicemail.cancel() }
+                            specificHelp = "Voicemail tap cancelled. Confirm the same message with “Yes, delete it.”"
+                            abandonBatch = true
+                            guard index == updates.count - 1, arrival >= target.started + 0.6,
+                                  await voicemail.finishVoice(), !Task.isCancelled,
+                                  transition == current, !checking, streaming, leftApp, model.backgrounded,
+                                  model.inputReady, model.session?.id == device.id,
+                                  let f = model.latestFrame, valid(f),
+                                  target.accepts(action,transition:current,arrival:arrival,
+                                      now:ProcessInfo.processInfo.systemUptime,voiceConfirmed:true,
+                                      sameScreen:voicemail.matches(f.image)) else {
+                                throw GlideError("Voicemail click not confirmed.")
+                            }
+                            specificHelp = nil
+                        }
+                        tapped = true; tapPoint = CGPoint(x:x,y:y)
+                    }
                     let size = originalSize
                     issue = .deliveryFailed
                     if case let .swipe(x,y,endX,endY,_) = action {
@@ -1068,6 +1135,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             } catch {
                 try Task.checkCancellation()
                 edits = DraftEditWindow()
+                if voicemail.pending != nil { abandonBatch = true; voicemail.cancel() }
                 cancelContact()
                 if let delivery = error as? PhoneInputDelivery.Failure {
                     switch delivery {
@@ -1076,7 +1144,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     }
                 }
                 diagnostics.record(actionKind,issue,since:began,arrival:arrival,scroll:scrollStep,link:linkPath,pickupMs:pickupMs,serviceMs:serviceMs)
-                if launch == nil && streaming && arrival >= acceptingNotesSince && !checking {
+                if let specificHelp, streaming, arrival >= acceptingNotesSince, !checking {
+                    display(SessionNote(.help,specificHelp))
+                } else if launch == nil && streaming && arrival >= acceptingNotesSince && !checking {
                     switch issue {
                     case .unsupported, .invalidAction: display(SessionNote(.help,"I can’t perform that action on this iPhone."))
                     case .deliveryFailed, .inputUnavailable: display(SessionNote(.help,"I couldn’t control this screen. Try again."))

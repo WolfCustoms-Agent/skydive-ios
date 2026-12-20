@@ -227,10 +227,70 @@ struct NavigationFeedback {
     }
 }
 
+// Only match a unique lower composer hint. Focus and typing are separate turns.
+enum MessageComposer {
+    static let command = "[[skydive:focus-message]]"
+    struct Label {
+        let text: String
+        let confidence: Float
+        let box: CGRect  // Normalized, top left
+    }
+    static func target(_ labels: [Label]) -> CGPoint? {
+        let names: Set<String> = ["imessage","text message","text message sms","text message rcs",
+            "text message mms","message","type a message","write a message","aa"]
+        var points = [CGPoint]()
+        for label in labels where label.confidence >= 0.65 {
+            let text = label.text.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator:" ")
+            let box = label.box
+            guard names.contains(text), (0.075...0.72).contains(box.minX),
+                  box.maxX < 0.86, (0.36...0.95).contains(box.midY),
+                  (0.006...0.06).contains(box.height), box.width > 0 else { continue }
+            if ["aa","message"].contains(text) && !(box.midY >= 0.81 || (0.44...0.68).contains(box.midY)) { continue }
+            points.append(CGPoint(x:box.midX,y:box.midY))
+        }
+        return points.count == 1 ? points.first : nil
+    }
+}
+
+// Asking arms one ordinary click only after a separate spoken answer.
+struct VoicemailRequest {
+    let point: CGPoint
+    let transition: UUID
+    let started: Double
+    static let prefix = "[[skydive:ask-voicemail:"
+    static let duration = 18.0
+    static func parse(_ body: [String:Any], width: Int, height: Int, transition: UUID, now: Double) throws -> Self? {
+        guard body["type"] as? String == "computer.text", let text = body["text"] as? String,
+              text.hasPrefix(prefix) else { return nil }
+        let invalid = GlideError("Invalid voicemail target.")
+        let fields = text.dropFirst(prefix.count).dropLast(2).split(separator:":",omittingEmptySubsequences:false)
+        guard text.hasSuffix("]]"), fields.count == 2, width > 0, height > 0,
+              fields.allSatisfy({ !$0.isEmpty && $0.utf8.allSatisfy { (48...57).contains($0) } }),
+              let x = Int(fields[0]), let y = Int(fields[1]),
+              body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true,
+              body["keys"] == nil, body["key"] == nil else { throw invalid }
+        let point = CGPoint(x:Double(x)/Double(width),y:Double(y)/Double(height))
+        guard (0.03...0.97).contains(point.x), (0.12...0.95).contains(point.y) else { throw invalid }
+        return Self(point:point,transition:transition,started:now)
+    }
+    static func affirmative(_ phrase: String) -> Bool {
+        let words = phrase.lowercased().split(whereSeparator: { !$0.isLetter && !$0.isNumber }).joined(separator:" ")
+        return ["yes delete it","yes delete this voicemail","confirm delete voicemail",
+                "yes delete this voice mail","confirm delete voice mail"].contains(words)
+    }
+    func accepts(_ action: PhoneAction?, transition: UUID, arrival: Double, now: Double,
+                 voiceConfirmed: Bool, sameScreen: Bool) -> Bool {
+        guard case let .tap(x,y) = action, voiceConfirmed, sameScreen,
+              transition == self.transition, arrival >= started + 0.6, arrival <= now,
+              now - started <= Self.duration else { return false }
+        return abs(point.x - x) <= 0.018 && abs(point.y - y) <= 0.01
+    }
+}
+
 // Draft controls are separate from normal typing, keyboard shortcuts and replies.
 // Validate the entire payload before the first character reaches the phone.
 enum DraftInput: Equatable {
-    case write([PhoneAction]), select, backspace
+    case focus, write([PhoneAction]), select, backspace
 
     static func parse(_ body: [String:Any]) throws -> Self? {
         let invalid = GlideError("Unsupported draft edit.")
@@ -244,14 +304,17 @@ enum DraftInput: Equatable {
         }
         guard kind == "computer.text", let text = body["text"] as? String else { return nil }
         let prefix = "[[skydive:draft:"
-        guard text.hasPrefix(prefix) || text == "[[skydive:select-draft]]" else { return nil }
+        guard text.hasPrefix(prefix) || text == "[[skydive:select-draft]]" || text == MessageComposer.command else { return nil }
         guard body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true,
               body["key"] == nil, body["keys"] == nil, body["character"] == nil else { throw invalid }
+        if text == MessageComposer.command { return .focus }
         if text == "[[skydive:select-draft]]" { return .select }
         guard text.hasSuffix("]]") else { throw invalid }
         let value = String(text.dropFirst(prefix.count).dropLast(2))
             .replacingOccurrences(of:"’",with:"'").replacingOccurrences(of:"‘",with:"'")
             .replacingOccurrences(of:"“",with:"\"").replacingOccurrences(of:"”",with:"\"")
+            .replacingOccurrences(of:"…",with:"...").replacingOccurrences(of:"—",with:"-")
+            .replacingOccurrences(of:"–",with:"-").replacingOccurrences(of:"\u{00A0}",with:" ")
         guard (1...160).contains(value.utf8.count), !value.trimmingCharacters(in:.whitespaces).isEmpty,
               !value.contains("[["), !value.contains("]]"), value.utf8.allSatisfy({ (32...126).contains($0) })
         else { throw invalid }

@@ -2,6 +2,7 @@
 #import "Waveform.h"
 #import <AVFoundation/AVFoundation.h>
 #import <stdatomic.h>
+#import <os/lock.h>
 
 // RemoteIO converts the active hardware format to the mono PCM format agreed
 // with WebRTC. All buffers and blocks are prepared before the first callback.
@@ -18,6 +19,10 @@ enum { Rate = 48000, Capacity = 8192 };
     Waveform _wave;
     _Atomic(uint64_t) _snapshot;
     int16_t _pcm[Capacity];
+    os_unfair_lock _voiceLock;
+    atomic_bool _checkingVoice, _lostSamples;
+    unsigned _filled;
+    int16_t _voiceSamples[Rate];
 }
 
 static OSStatus capture(void *context, AudioUnitRenderActionFlags *flags,
@@ -30,6 +35,18 @@ static OSStatus capture(void *context, AudioUnitRenderActionFlags *flags,
     if (rc != noErr) { atomic_store(&d->_status,rc); return noErr; }
     atomic_fetch_add(&d->_received,count);
     atomic_store_explicit(&d->_snapshot,waveformAppend(&d->_wave,d->_pcm,count),memory_order_relaxed);
+    // Do not block the realtime callback. Reject the check on any gap.
+    if (atomic_load(&d->_checkingVoice)) {
+        if (os_unfair_lock_trylock(&d->_voiceLock)) {
+            if (atomic_load(&d->_checkingVoice)) {
+                if (count <= Rate - d->_filled) {
+                    memcpy(d->_voiceSamples + d->_filled,d->_pcm,count*sizeof(int16_t));
+                    d->_filled += count;
+                } else atomic_store(&d->_lostSamples,true);
+            }
+            os_unfair_lock_unlock(&d->_voiceLock);
+        } else atomic_store(&d->_lostSamples,true);
+    }
     if (!atomic_load(&d->_signal)) {
         for (UInt32 i = 0; i < count; i++) {
             if (d->_pcm[i] > 3 || d->_pcm[i] < -3) { atomic_store(&d->_signal,true); break; }
@@ -54,6 +71,40 @@ static OSStatus playback(void *context, AudioUnitRenderActionFlags *flags,
     return noErr;
 }
 
+- (instancetype)init {
+    if ((self = [super init])) _voiceLock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT;
+    return self;
+}
+- (BOOL)beginVoiceCheck {
+    os_unfair_lock_lock(&_voiceLock);
+    BOOL ok = atomic_load(&_sharing) && !atomic_load(&_checkingVoice);
+    if (ok) {
+        _filled = 0;
+        atomic_store(&_lostSamples,false);
+        atomic_store(&_checkingVoice,true);
+    }
+    os_unfair_lock_unlock(&_voiceLock);
+    return ok;
+}
+- (NSInteger)readVoiceSamples:(int16_t *)destination capacity:(NSUInteger)capacity {
+    os_unfair_lock_lock(&_voiceLock);
+    NSInteger n = -1;
+    if (atomic_load(&_checkingVoice) && !atomic_load(&_lostSamples) && _filled <= capacity) {
+        n = _filled;
+        memcpy(destination,_voiceSamples,_filled*sizeof(int16_t));
+        memset(_voiceSamples,0,_filled*sizeof(int16_t));
+        _filled = 0;
+    }
+    os_unfair_lock_unlock(&_voiceLock);
+    return n;
+}
+- (void)endVoiceCheck {
+    os_unfair_lock_lock(&_voiceLock);
+    atomic_store(&_checkingVoice,false);
+    memset(_voiceSamples,0,_filled*sizeof(int16_t));
+    _filled = 0;
+    os_unfair_lock_unlock(&_voiceLock);
+}
 - (BOOL)startCapture {
     [self stopCapture];
     // Frame counts span every resume and retry in this one call.
@@ -108,6 +159,7 @@ static OSStatus playback(void *context, AudioUnitRenderActionFlags *flags,
 }
 - (void)closeUnit {
     atomic_store(&_sharing,false);
+    [self endVoiceCheck];
     if (_unit) {
         AudioOutputUnitStop(_unit);
         AudioUnitUninitialize(_unit);

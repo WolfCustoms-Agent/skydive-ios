@@ -5,6 +5,10 @@
 @interface SkydiveAudio : NSObject <RTCAudioDevice>
 - (BOOL)startCapture;
 - (void)stopCapture;
+// Only during a single, user-enabled confirmation. No second audio session.
+- (BOOL)beginVoiceCheck;
+- (void)endVoiceCheck;
+- (NSInteger)readVoiceSamples:(int16_t * _Nonnull)destination capacity:(NSUInteger)capacity NS_SWIFT_NAME(readVoiceSamples(_:capacity:));
 @property(nonatomic,readonly) uint64_t waveformSnapshot;
 @property(nonatomic,readonly) NSUInteger inputFrames;
 @property(nonatomic,readonly) NSUInteger deliveredFrames;

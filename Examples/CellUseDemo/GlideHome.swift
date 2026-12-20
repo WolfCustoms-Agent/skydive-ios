@@ -340,6 +340,9 @@ private struct SkydiveSettings: View {
     @AppStorage("launch.disabled") private var launchDisabled = false
     @AppStorage("launch.alarmRoutine") private var alarmRoutine = false
     @AppStorage("screen.alwaysRefresh") private var alwaysRefresh = false
+    @AppStorage("voicemail.voiceApproval") private var voicemail = false
+    @State private var requestingVoice = false
+    @State private var voiceProblem = false
     @State private var checkingPhone = false
     @State private var screenCheck = ""
     @State private var confirmSignOut = false
@@ -406,6 +409,28 @@ private struct SkydiveSettings: View {
                     } else if !launchDisabled {
                         Text("Say “Open Messages” or name another installed app. Skydive matches names on this iPhone and can use Search if needed.")
                     }
+                }
+                Section {
+                    Toggle("Confirm voicemail deletion by voice",isOn:Binding(get:{ voicemail },set:{ enabled in
+                        voiceProblem = false
+                        if !enabled { voicemail = false; return }
+                        requestingVoice = true
+                        Task { @MainActor in
+                            let allowed = await VoicemailCheck.askPermission()
+                            voicemail = allowed && VoicemailCheck.available
+                            voiceProblem = !voicemail
+                            requestingVoice = false
+                        }
+                    })).disabled(requestingVoice)
+                } footer: {
+                    if voiceProblem {
+                        Text("Allow Speech Recognition for Skydive in iPhone Settings. On-device English (US) recognition is required.")
+                    } else {
+                        Text("Next session, open one voicemail in Phone and ask to delete it. Wait for the prompt, then say “Yes, delete it.” Your iPhone checks that phrase locally. Your carrier may erase the message permanently.")
+                    }
+                }
+                .onAppear {
+                    if voicemail && !VoicemailCheck.available { voicemail = false; voiceProblem = true }
                 }
                 ReplyPreferences()
                 Section {
