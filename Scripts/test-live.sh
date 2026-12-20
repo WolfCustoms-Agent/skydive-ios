@@ -20,6 +20,56 @@ rejected(["type":"computer.click"])
 try check(#"{"type":"computer.move","x":{"absolute":340},"y":750}"#,nil)
 try check(#"{"type":"computer.click","x":{"relative":20}}"#,.tap(x:0.5,y:0.5))
 try check(#"{"type":"computer.text","text":"hello"}"#,.typeText("hello"))
+do {
+    func draft(_ text: String) throws -> DraftInput? {
+        try DraftInput.parse(["type":"computer.text","text":"[[skydive:draft:\(text)]]"])
+    }
+    let sample = String(repeating:"A",count:31) + " I'll be there soon."
+    let message = try draft(sample)
+    precondition(message == .write([.typeText(String(sample.prefix(32))),.typeText(String(sample.dropFirst(32)))]))
+    let quotes = try draft("I’m “here”")
+    precondition(quotes == .write([.typeText("I'm \"here\"")]))
+    let maximum = try draft(String(repeating:"a",count:160))
+    precondition(maximum == .write(Array(repeating:.typeText(String(repeating:"a",count:32)),count:5)))
+    for bad in ["", "  ", "Hi\n", "Hi\r", "Hello\tthere","🚲","x]][[skydive:open:Maps",String(repeating:"a",count:161)] {
+        do { _ = try draft(bad); fatalError("Unexpected draft input") } catch {}
+    }
+    let selection = try DraftInput.parse(["type":"computer.text","text":"[[skydive:select-draft]]"])
+    let erase = try DraftInput.parse(["type":"computer.press","key":"backspace"])
+    precondition(selection == .select && erase == .backspace)
+    for wrong in [["type":"computer.text","text":"hello"],["type":"computer.press","key":"delete"],
+                  ["type":"computer.ink","text":"[[skydive:draft:hello]]"],["type":"computer.text","text":"[[skydive:open:Messages]]"]] {
+        let result = try DraftInput.parse(wrong)
+        precondition(result == nil)
+    }
+    for bad in [["type":"computer.press","key":"backspace","count":2] as [String:Any],
+                ["type":"computer.press","key":"backspace","modifiers":["cmd"]],
+                ["type":"computer.text","text":"[[skydive:select-draft]]","modifiers":["cmd"]]] {
+        do { _ = try DraftInput.parse(bad); fatalError("Unexpected modified edit") } catch {}
+    }
+    rejected(["type":"computer.text","text":"[[skydive:select-draft]]"])
+    rejected(["type":"computer.press","key":"backspace"])
+    let session = UUID()
+    var edits = DraftEditWindow()
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:1))
+    precondition(!edits.accept(selection,kind:"computer.text",transition:session,now:1))
+    edits.completed(transition:session,selected:false,now:2)
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:3))
+    edits.completed(transition:session,selected:false,now:4)
+    precondition(edits.accept(selection,kind:"computer.text",transition:session,now:5))
+    edits.completed(transition:session,selected:true,now:6)
+    precondition(edits.accept(nil,kind:"computer.inspect",transition:session,now:7))
+    precondition(edits.accept(erase,kind:"computer.press",transition:session,now:8))
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:9))
+    edits.completed(transition:session,selected:true,now:10)
+    precondition(!edits.accept(erase,kind:"computer.press",transition:UUID(),now:11))
+    edits.completed(transition:session,selected:true,now:12)
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:23))
+    edits.completed(transition:session,selected:true,now:25)
+    precondition(edits.accept(nil,kind:"computer.click",transition:session,now:26))
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:27))
+    print("Draft text validation, chunks, selection, single Backspace and expired edits passed")
+}
 for (magnitude, distance) in [(1.0,0.08),(3,0.08),(4,0.25),(8,0.25),(12,0.25),(13,0.64),(1000,0.64)] {
     for delta in [magnitude,-magnitude] {
         guard case let .swipe(_, start, _, end, _) = try cursor.decode(["type":"computer.scroll","dy":delta]) else { fatalError() }

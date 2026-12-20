@@ -47,3 +47,4 @@ swift test --package-path Runtime
 bash Scripts/test-reconnect.sh
 bash Scripts/test-live.sh
 bash Scripts/test-launch-worker.sh
+bash Scripts/test-renderer.sh

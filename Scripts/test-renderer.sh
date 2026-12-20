@@ -35,6 +35,39 @@ import Foundation
     static func main() async {
         let renderer = SkydiveRenderer(width:64,height:128)
         let t = Date()
+        // A minute of synthetic 20 Hz captures. Only repeated screen frames
+        // are counted here. This is not a measure of account charges.
+        func idleSubmissions(saving: Bool) -> Int {
+            var clock = ScreenRefresh()
+            clock.saveIdleFrames = saving
+            clock.wake(t)
+            var gate = ScreenPacing()
+            var count = 0
+            var sent = Date.distantPast
+            for i in 0..<1200 {
+                let now = t + Double(i)/20
+                let force = clock.needsUpdate(at:now,sent:sent)
+                guard gate.shouldRender(now,urgent:clock.needsWakeFrame(since:sent)) else { continue }
+                gate.rendered(duplicate:!force)
+                if force { sent = now; count += 1 }
+            }
+            return count
+        }
+        let original = idleSubmissions(saving:false)
+        let quiet = idleSubmissions(saving:true)
+        precondition(quiet > 0 && quiet * 2 < original)
+        print("Idle simulation over 60 seconds with unchanged pixels, standard \(original), reduced \(quiet)")
+        var clock = ScreenRefresh()
+        precondition(!clock.needsUpdate(at:t+4,sent:t))
+        precondition(clock.needsUpdate(at:t+5,sent:t))
+        clock.wake(t+4)
+        precondition(clock.needsWakeFrame(since:t+3.9))
+        precondition(clock.needsUpdate(at:t+4,sent:t+3.9))
+        precondition(!clock.needsWakeFrame(since:t+4))
+        precondition(clock.needsUpdate(at:t+4,sent:t))
+        precondition(!clock.needsUpdate(at:t+4.1,sent:t+4))
+        precondition(clock.needsUpdate(at:t+5.1,sent:t+4))
+        precondition(!clock.needsUpdate(at:t+7.5,sent:t+4))
         var pacing = ScreenPacing()
         for i in 0..<3 {
             precondition(pacing.shouldRender(t+Double(i)*0.15,urgent:false))
