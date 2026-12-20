@@ -1,10 +1,17 @@
 import Foundation
 import DeviceHubCore
 import DeviceHubMedia
-import NetworkExtension
 
 enum GlideReconnectError: Error {
     case tunnel, unavailable, choose, pairing, network, portrait, busy
+
+    static var tunnelRecovery: String {
+        #if SKYDIVE_EXTERNAL_VPN
+        return "Turn on LocalDevVPN with Device IP 10.7.0.1, then return to Skydive and try again."
+        #else
+        return "Skydive couldn’t start its local VPN. Check for another active VPN and try again."
+        #endif
+    }
 }
 
 @MainActor extension ProbeModel {
@@ -27,7 +34,7 @@ enum GlideReconnectError: Error {
         // Stop already closed the transport. Keep the idle paired client.
         if hasSession || connecting || discoveryActive { await stop() }
         try Task.checkCancellation()
-        do { try await localConnection.connect(displayName:"Skydive") }
+        do { try await connectPhoneTunnel() }
         catch { try Task.checkCancellation(); throw GlideReconnectError.tunnel }
         try Task.checkCancellation()
         await prepare()

@@ -2,7 +2,6 @@ import DeviceHubMedia
 import SwiftUI
 import DeviceHubClient
 import DeviceHubCore
-import NetworkExtension
 import UIKit
 
 struct PhoneSetup: View {
@@ -28,6 +27,13 @@ struct PhoneSetup: View {
     }
 
     private var busy: Bool { [.starting,.pairing,.finding].contains(stage) }
+    private var canDisconnect: Bool {
+        #if SKYDIVE_EXTERNAL_VPN
+        return model.initialized
+        #else
+        return model.hasSession || model.phoneTunnelReady
+        #endif
+    }
     private var title: String {
         switch stage {
         case .welcome: returning ? "Reconnect your iPhone" : "Give Skydive control"
@@ -100,13 +106,13 @@ struct PhoneSetup: View {
                     dismiss()
                 }
             }
-            if !busy && (model.hasSession || !model.devices.isEmpty || model.localConnection.status == .connected) {
+            if !busy && (canDisconnect || !model.devices.isEmpty) {
                 ToolbarItem(placement:.primaryAction) {
                     Menu {
                         if model.hasSession || model.agentRun != nil {
                             Button("Other controls",systemImage:"slider.horizontal.3") { tools = true }
                         }
-                        if model.hasSession || model.localConnection.status == .connected {
+                        if canDisconnect {
                             Button("Disconnect",systemImage:"power",role:.destructive) { disconnect() }
                         }
                         if !model.devices.isEmpty {
@@ -119,7 +125,7 @@ struct PhoneSetup: View {
         .interactiveDismissDisabled(busy)
         .onAppear {
             if model.phoneReady { stage = .ready }
-            else if model.localConnection.status == .connected && model.initialized && !model.hasSession {
+            else if model.initialized && !model.hasSession && model.phoneTunnelReady {
                 if model.devices.isEmpty { stage = .pair }
                 else if model.devices.count > 1 || (UserDefaults.standard.string(forKey:"glide.lastPhone").map { saved in
                     !model.devices.contains { $0.id.rawValue == saved }
@@ -144,7 +150,11 @@ struct PhoneSetup: View {
         case .welcome, .starting:
             VStack(spacing:18) {
                 item("network","Local network","Tap Allow so Skydive can find this iPhone.")
+                #if SKYDIVE_EXTERNAL_VPN
+                item("shield","LocalDevVPN","Open LocalDevVPN and connect with Device IP 10.7.0.1. Keep it connected while you use Skydive.")
+                #else
                 item("shield","VPN configuration","Tap Allow to connect Skydive to this phone. This can replace another active VPN. Your regular internet traffic stays outside Skydive.")
+                #endif
             }.card()
         case .pair, .pairing:
             if let code = model.pairingCode, stage == .pairing {
@@ -212,7 +222,7 @@ struct PhoneSetup: View {
 
     private func disconnect() {
         work?.cancel()
-        model.localConnection.disconnect()
+        model.disconnectPhoneTunnel()
         stage = .welcome
         work = Task { await model.stop() }
     }
@@ -224,9 +234,9 @@ struct PhoneSetup: View {
         work = Task {
             if model.hasSession || model.agentRun != nil || model.initialized { await model.stop() }
             guard !Task.isCancelled else { return }
-            do { try await model.localConnection.connect(displayName:"Skydive") }
+            do { try await model.connectPhoneTunnel() }
             catch {
-                if !Task.isCancelled { fail("Allow Skydive to add a VPN configuration. If another VPN is active, pause it first.") }
+                if !Task.isCancelled { fail(GlideReconnectError.tunnelRecovery) }
                 return
             }
             guard !Task.isCancelled else { return }
