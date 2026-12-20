@@ -1,6 +1,14 @@
 name: Validate cell-use
 on:
   workflow_dispatch:
+    inputs:
+      variant:
+        description: iPhone VPN configuration
+        type: choice
+        default: embedded-vpn
+        options:
+          - embedded-vpn
+          - external-vpn
   push:
     branches: [main]
     paths:
@@ -11,7 +19,7 @@ on:
       - Package.swift
       - Scripts/**
       - Config/**
-      - project.yml
+      - project*.yml
       - dependencies.json
       - Patches/**
       - .github/workflows/validate.yml
@@ -30,7 +38,7 @@ jobs:
       - run: swift test --package-path Runtime
       - run: python3 Scripts/test-bootstrap.py
   ios-build:
-    # Compile on GitHub's documented Xcode 27 preview image; no signing secrets.
+    # Compile on GitHub's Xcode 27 image without signing credentials.
     # Deliberately opt-in because macOS minutes may count against the account.
     if: github.event_name == 'workflow_dispatch'
     runs-on: xcode-27
@@ -44,7 +52,15 @@ jobs:
             sh /tmp/rustup-init.sh -y --profile minimal --no-modify-path
           fi
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - run: bash Scripts/build-macos.sh
+      - name: Build iPhone app
+        env:
+          SKYDIVE_BUILD_VARIANT: ${{ inputs.variant }}
+        run: |
+          if [[ "$SKYDIVE_BUILD_VARIANT" == external-vpn ]]; then
+            bash Scripts/build-macos.sh --external-vpn
+          else
+            bash Scripts/build-macos.sh
+          fi
       - name: Preserve synthetic OCR fixture on failure
         if: failure()
         uses: actions/upload-artifact@v4
@@ -56,6 +72,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always() && !cancelled()
         with:
-          name: unsigned-cell-use-demo
-          path: .build/cell-use-demo-unsigned.ipa
+          name: ${{ inputs.variant == 'external-vpn' && 'unsigned-skydive-external-vpn' || 'unsigned-cell-use-demo' }}
+          path: ${{ inputs.variant == 'external-vpn' && '.build/skydive-external-vpn-unsigned.ipa' || '.build/cell-use-demo-unsigned.ipa' }}
+          include-hidden-files: true
           if-no-files-found: error
