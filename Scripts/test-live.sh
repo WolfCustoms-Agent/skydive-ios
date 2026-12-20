@@ -6,6 +6,7 @@ trap 'rm -rf "$tmp"' EXIT
 swiftc -swift-version 6 -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift -o "$tmp/libCellUse.dylib" -emit-module-path "$tmp/CellUse.swiftmodule"
 cat > "$tmp/main.swift" <<'SWIFT'
 import Foundation
+import CoreGraphics
 import CellUse
 var cursor = GlideCursor(width:720,height:1500)
 @MainActor func check(_ json:String, _ expected:PhoneAction?) throws {
