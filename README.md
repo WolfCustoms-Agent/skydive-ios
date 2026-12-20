@@ -73,6 +73,23 @@ open CellUseDemo.xcodeproj
 
 The [build script](Scripts/build-macos.sh) fetches the pinned dependencies, builds the Rust bridge, generates the Xcode project, compiles an unsigned device build, and runs the Swift package tests. Select the **CellUseDemo** scheme and your iPhone in Xcode. Choose **Product → Run** to sign and install **Skydive**.
 
+### Build with a free Apple Account
+
+Use the external-VPN build on a physical iPhone running iOS 27. This build uses the App Store's [LocalDevVPN](https://apps.apple.com/us/app/localdevvpn/id6755608044) for the on-device connection.
+
+On a Mac with the same build tools, run:
+
+```sh
+bash Scripts/build-macos.sh --external-vpn
+open CellUseDemoExternalVPN.xcodeproj
+```
+
+Select your Personal Team for both **CellUseDemo** and **SkydiveActivity**, and use a unique bundle ID in `Config/Local.xcconfig`. Select your phone and run the **CellUseDemo** scheme.
+
+The **Validate cell-use** GitHub Actions workflow can also build this variant. Choose **external-vpn** when you run it, then download **unsigned-skydive-external-vpn**. The IPA still needs to be signed for your iPhone. When signing outside Xcode, keep the app's bundle ID and the permitted background task identifier in sync as described in [the signing notes](Docs/setup.md#install).
+
+On the phone, enable Developer Mode and prepare the developer services as described in [device setup](Docs/setup.md#prepare-developer-services). Connect LocalDevVPN with Device IP `10.7.0.1`, keep Wi-Fi on and complete **Settings → Phone control** in Skydive. Turn off the VPN from LocalDevVPN when you finish. Apple's free development profiles expire after seven days.
+
 ## Opening apps
 
 Try “Open Spotify”, “Open Clock” or “Open Apple Maps”. Skydive keeps one app-service connection per paired session and handles launches alongside screenshot capture. It doesn’t terminate running apps or pass arguments. If the app service is unavailable, Skydive can still use Home or Search. Check the destination since a successful request doesn’t guarantee the app came to the front.

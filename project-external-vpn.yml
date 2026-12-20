@@ -1,0 +1,8 @@
+include: project-common.yml
+name: CellUseDemoExternalVPN
+
+targets:
+  CellUseDemo:
+    settings:
+      base:
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) SKYDIVE_EXTERNAL_VPN"
