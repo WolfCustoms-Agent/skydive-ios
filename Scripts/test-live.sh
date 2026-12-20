@@ -21,6 +21,59 @@ try check(#"{"type":"computer.move","x":{"absolute":340},"y":750}"#,nil)
 try check(#"{"type":"computer.click","x":{"relative":20}}"#,.tap(x:0.5,y:0.5))
 try check(#"{"type":"computer.text","text":"hello"}"#,.typeText("hello"))
 do {
+    func label(_ text: String, _ y: Double, confidence: Float = 0.94) -> MessageComposer.Label {
+        .init(text:text,confidence:confidence,box:CGRect(x:0.26,y:y,width:0.12,height:0.02))
+    }
+    let to = label("To:",0.14), recipient = label("Message",0.19)
+    for hint in ["iMessage","Text Message • RCS","Text Message • SMS","Aa","Message…","Type a message"] {
+        for y in [0.57,0.90] {
+            let point = MessageComposer.target([to,recipient,label(hint,y)])
+            precondition(point != nil && abs(point!.y-y-0.01) < 0.001)
+        }
+    }
+    precondition(MessageComposer.target([to,recipient,label("Search",0.89)]) == nil)
+    precondition(MessageComposer.target([label("iMessage",0.90,confidence:0.25)]) == nil)
+    precondition(MessageComposer.target([label("Aa",0.58),label("Message",0.86)]) == nil)
+    precondition(MessageComposer.target([label("Aa",0.962)]) == nil)
+    let focus = ["type":"computer.text","text":MessageComposer.command]
+    let parsed = try DraftInput.parse(focus)
+    precondition(parsed == .focus && QuickLaunch.parse(focus) == nil)
+    rejected(focus)
+    let body = try DraftInput.parse(["type":"computer.text","text":"[[skydive:draft:Wait… I’m here—now]]"])
+    precondition(body == .write([.typeText("Wait... I'm here-now")]))
+    print("Apple Messages and Messenger composer targeting, recipient exclusion and ambiguous hints passed")
+}
+do {
+    let transition = UUID()
+    let question = ["type":"computer.text","text":"[[skydive:ask-voicemail:360:750]]"]
+    let prompt = try VoicemailRequest.parse(question,width:720,height:1500,transition:transition,now:1)!
+    rejected(question)
+    rejected(["type":"computer.text","text":"[[skydive:cancel-voicemail]]"])
+    precondition(QuickLaunch.parse(question) == nil)
+    precondition(GlideAccount.voicemailInstructions(enabled:true).contains(VoicemailRequest.prefix))
+    precondition(!GlideAccount.voicemailInstructions(enabled:false).contains(VoicemailRequest.prefix))
+    precondition(VoicemailRequest.affirmative("Yes, delete it."))
+    for wrong in ["", "no", "yes", "delete it", "don't delete it", "yes don't delete it", "yes delete it wait", "yes delete everything"] {
+        precondition(!VoicemailRequest.affirmative(wrong))
+    }
+    let tap = PhoneAction.tap(x:0.5,y:0.5)
+    precondition(prompt.accepts(tap,transition:transition,arrival:4,now:5,voiceConfirmed:true,sameScreen:true))
+    precondition(!prompt.accepts(tap,transition:transition,arrival:4,now:5,voiceConfirmed:false,sameScreen:true))
+    precondition(!prompt.accepts(tap,transition:transition,arrival:4,now:5,voiceConfirmed:true,sameScreen:false))
+    precondition(!prompt.accepts(tap,transition:UUID(),arrival:4,now:5,voiceConfirmed:true,sameScreen:true))
+    precondition(!prompt.accepts(tap,transition:transition,arrival:1.1,now:5,voiceConfirmed:true,sameScreen:true))
+    precondition(!prompt.accepts(tap,transition:transition,arrival:20,now:21,voiceConfirmed:true,sameScreen:true))
+    precondition(!prompt.accepts(.tap(x:0.8,y:0.5),transition:transition,arrival:4,now:5,voiceConfirmed:true,sameScreen:true))
+    for invalid in ["100:0","810:450","120:1800","1:2:3","300:-5","x:y","360:500]][[skydive:clock"] {
+        do {
+            _ = try VoicemailRequest.parse(["type":"computer.text","text":"[[skydive:ask-voicemail:\(invalid)]]"],
+                width:720,height:1500,transition:transition,now:1)
+            fatalError("Invalid voicemail question accepted")
+        } catch {}
+    }
+    print("Voicemail opt-in instructions, phrase, timing, screen change and wrong click rejection passed")
+}
+do {
     func draft(_ text: String) throws -> DraftInput? {
         try DraftInput.parse(["type":"computer.text","text":"[[skydive:draft:\(text)]]"])
     }
