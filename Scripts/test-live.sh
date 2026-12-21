@@ -113,15 +113,19 @@ do {
     precondition(edits.accept(selection,kind:"computer.text",transition:session,now:5))
     edits.completed(transition:session,selected:true,now:6)
     precondition(edits.accept(nil,kind:"computer.inspect",transition:session,now:7))
-    precondition(edits.accept(erase,kind:"computer.press",transition:session,now:8))
-    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:9))
+    precondition(edits.accept(nil,kind:"computer.move",transition:session,now:8,pointerIsIdle:true))
+    precondition(edits.accept(erase,kind:"computer.press",transition:session,now:18))
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:19))
     edits.completed(transition:session,selected:true,now:10)
     precondition(!edits.accept(erase,kind:"computer.press",transition:UUID(),now:11))
     edits.completed(transition:session,selected:true,now:12)
-    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:23))
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:31))
     edits.completed(transition:session,selected:true,now:25)
     precondition(edits.accept(nil,kind:"computer.click",transition:session,now:26))
     precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:27))
+    edits.completed(transition:session,selected:true,now:28)
+    precondition(edits.accept(nil,kind:"computer.move",transition:session,now:29,pointerIsIdle:false))
+    precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:30))
     print("Draft text validation, chunks, selection, single Backspace and expired edits passed")
 }
 for (magnitude, distance) in [(1.0,0.08),(3,0.08),(4,0.25),(8,0.25),(12,0.25),(13,0.64),(1000,0.64)] {
@@ -150,6 +154,9 @@ for (key,app) in [("F1", QuickLaunch.clock), ("F2", .spotify), ("F3", .maps), ("
     rejected(cmd)
 }
 precondition(QuickLaunch.parse(["type":"computer.press","key":"f5"]) == nil)
+let instagram = ["type":"computer.text","text":"[[skydive:open:INSTAGRAM]]"]
+precondition(QuickLaunch.parse(instagram) == .instagram && !QuickLaunch.instagram.usesAppList)
+rejected(instagram)
 precondition(QuickLaunch.routineURL.absoluteString == "shortcuts://run-shortcut?name=Skydive%20Alarms")
 print("App link routes, opt-in, foreground, retry and reply isolation passed")
 let answer = SessionNote.ink(ink)!
