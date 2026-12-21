@@ -80,7 +80,7 @@ mod core_device {
         ) -> Result<(), ()> {
             assert!(args.is_empty() && !kill && !suspended);
             assert!(matches!(target, "com.apple.mobiletimer" | "com.spotify.client" | "com.apple.Maps" |
-                "test.messages" | "test.new"));
+                "com.burbn.instagram" | "test.messages" | "test.new"));
             REQUESTS.fetch_add(1, SeqCst);
             if target == "com.apple.Maps" {
                 std::future::pending().await
@@ -131,9 +131,10 @@ async fn connection_reuse_and_timeout() {
     use quick_launch::*;
     REQUESTS.store(0, SeqCst);
     CONNECTIONS.store(0, SeqCst);
+    LISTINGS.store(0, SeqCst);
     let worker = tokio::spawn(serve(tcp::handle::AdapterHandle, RsdHandshake));
     tokio::task::yield_now().await;
-    for target in [1, 2, 3, 1] {
+    for target in [1, 2, 4, 3, 1] {
         let id = skydive_launch_begin(target);
         assert_ne!(id, 0);
         tokio::task::yield_now().await;
@@ -147,7 +148,8 @@ async fn connection_reuse_and_timeout() {
             if target == 3 { -4 } else { 1 }
         );
     }
-    assert_eq!(REQUESTS.load(SeqCst), 4);
+    assert_eq!(REQUESTS.load(SeqCst), 5);
+    assert_eq!(LISTINGS.load(SeqCst), 0);
     assert_eq!(CONNECTIONS.load(SeqCst), 2);
     worker.abort();
     let _ = worker.await;
