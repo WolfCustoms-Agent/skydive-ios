@@ -90,6 +90,7 @@ mod quick_launch {
             1 => "com.apple.mobiletimer",
             2 => "com.spotify.client",
             3 => "com.apple.Maps",
+            4 => "com.burbn.instagram",
             _ => return 0,
         };
         enqueue(Target::Fixed(bundle))
@@ -230,7 +231,7 @@ mod quick_launch {
             assert!(skydive_launch_ms(id, false) >= 0 && skydive_launch_ms(id, true) >= 0);
             skydive_launch_poll(id, true);
         });
-        assert_eq!(skydive_launch_begin(4), 0);
+        assert_eq!(skydive_launch_begin(5), 0);
         let first = skydive_launch_begin(1);
         assert_ne!(first, 0);
         assert_eq!(skydive_launch_begin(2), 0);
