@@ -22,6 +22,7 @@ import UIKit
         case .clock: id = skydive_launch_begin(1)
         case .spotify: id = skydive_launch_begin(2)
         case .maps: id = skydive_launch_begin(3)
+        case .instagram: id = skydive_launch_begin(4)
         case .installed(let name): id = name.withCString { skydive_launch_named($0) }
         case .routine:
             guard UIApplication.shared.applicationState == .active else { return (false,.launchExpired) }

@@ -334,11 +334,13 @@ struct DraftEditWindow {
     private var state: (transition: UUID, selected: Bool, until: Double)?
 
     mutating func completed(transition: UUID, selected: Bool, now: Double) {
-        state = (transition,selected,now + (selected ? 8 : 45))
+        state = (transition,selected,now + (selected ? 18 : 60))
     }
 
-    mutating func accept(_ input: DraftInput?, kind: String?, transition: UUID, now: Double) -> Bool {
+    mutating func accept(_ input: DraftInput?, kind: String?, transition: UUID, now: Double,
+                         pointerIsIdle: Bool = false) -> Bool {
         if kind == "computer.inspect" || kind == "computer.wait" || kind == "computer.sleep" { return true }
+        if kind == "computer.move" && pointerIsIdle { return true }
         defer { state = nil }
         guard input == .select || input == .backspace else { return true }
         guard let state, transition == state.transition, now <= state.until else { return false }
@@ -349,7 +351,7 @@ struct DraftEditWindow {
 // Only a complete command can request an installed app by display name.
 // The paired service supplies the bundle identifier locally.
 enum QuickLaunch: Hashable {
-    case clock, spotify, maps, routine
+    case clock, spotify, maps, instagram, routine
     case installed(String)
 
     var usesAppList: Bool {
@@ -379,7 +381,7 @@ enum QuickLaunch: Hashable {
                 guard !name.isEmpty, name.utf8.count <= 512,
                       name.rangeOfCharacter(from:.controlCharacters) == nil,
                       !name.contains("[["), !name.contains("]]"), !name.contains("://") else { return nil }
-                return .installed(name)
+                return name.caseInsensitiveCompare("Instagram") == .orderedSame ? .instagram : .installed(name)
             }
         }
         guard command["type"] as? String == "computer.press",

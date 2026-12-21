@@ -192,6 +192,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var feedback = NavigationFeedback()
     @ObservationIgnored private var refresh = ScreenRefresh()
     @ObservationIgnored private var edits = DraftEditWindow()
+    @ObservationIgnored private var selectedDraftScreen: ScreenMatch.Signature?
     @ObservationIgnored private let voicemail = VoicemailCheck()
     private var voicemailEnabled = false
     private var contactStart = 0.0
@@ -361,6 +362,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func pause() {
         guard streaming else { return }
+        selectedDraftScreen = nil
         voicemail.cancel()
         launcher.cancelLaunch()
         transition = UUID()
@@ -384,6 +386,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func background(_ value: Bool) {
         guard active, leftApp != value else { return }
+        selectedDraftScreen = nil
         voicemail.cancel()
         cancelContact()
         leftApp = value
@@ -401,6 +404,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func stop(_ reason: String = "Session ended.", _ end: GlideReport.End = .stopped) {
         guard active else { return }
+        selectedDraftScreen = nil
         voicemail.cancel()
         launcher.cancelLaunch()
         if let audioObserver { NotificationCenter.default.removeObserver(audioObserver) }
@@ -465,6 +469,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         let id = generation
         feedback = NavigationFeedback()
         edits = DraftEditWindow()
+        selectedDraftScreen = nil
         refresh = ScreenRefresh()
         refresh.saveIdleFrames = !UserDefaults.standard.bool(forKey:"screen.alwaysRefresh")
         refresh.wake(Date())
@@ -761,7 +766,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             return
         }
         switch event["type"] as? String {
-        case "computer.safety.started": edits = DraftEditWindow(); voicemail.invalidate(); cancelContact(); checking = true; return
+        case "computer.safety.started":
+            edits = DraftEditWindow()
+            selectedDraftScreen = nil
+            voicemail.invalidate(); cancelContact(); checking = true; return
         case "computer.safety.finished":
             guard event["outcome"] as? String != "blocked" else { failure = .safetyBlocked; throw GlideError("OpenAI blocked the action.") }
             checking = false; return
@@ -883,8 +891,11 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     specificHelp = "Voicemail request cancelled. Give the next command again."
                     throw GlideError("Interrupted voicemail request.")
                 }
-                guard edits.accept(draft,kind:kind,transition:current,now:ProcessInfo.processInfo.systemUptime)
-                    else { throw GlideError("Draft edit expired.") }
+                guard edits.accept(draft,kind:kind,transition:current,now:ProcessInfo.processInfo.systemUptime,
+                                   pointerIsIdle:!touching && cursor.dragStart == nil) else {
+                    specificHelp = "Draft selection expired. Recheck the message box and select the text again."
+                    throw GlideError("Draft edit expired.")
+                }
                 let verticalDrag = cursor.isVerticalDrag
                 if cancelling {
                     voicemail.cancel()
@@ -968,7 +979,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     try Task.checkCancellation()
                     guard sessionID == generation, streaming else { throw GlideError("Session changed.") }
                     // A later spoken request can retry a name after a transient failure.
-                    if launch == .routine || (path.blocksRepeat && !launch.usesAppList) {
+                    if launch == .routine || (path.blocksRepeat && !launch.usesAppList && launch != .instagram) {
                         failedLaunches.insert(launch)
                     }
                     issue = .deliveryFailed
@@ -1044,14 +1055,23 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                             guard validInput() else { throw GlideError("Draft view unavailable.") }
                         }
                     case .select:
+                        selectedDraftScreen = nil
+                        specificHelp = "I couldn’t select the draft. Check that the message box has focus."
                         try await device.command(.keyTap(.character("a"),modifiers:.command))
                     case .backspace:
+                        specificHelp = "The draft view changed. Recheck the highlighted text before clearing it."
+                        guard let reference = selectedDraftScreen, let frame = model.latestFrame,
+                              let signature = ScreenMatch.signature(frame.image),
+                              ScreenMatch.compare(reference,signature).matches else {
+                            throw GlideError("Draft selection changed.")
+                        }
+                        selectedDraftScreen = nil
                         try await device.command(.keyTap(.delete,modifiers:[]))
                     }
                     try Task.checkCancellation()
                     guard transition == current, streaming, !checking else { throw GlideError("Draft cancelled.") }
-                    if draft != .backspace && draft != .focus {
-                        edits.completed(transition:current,selected:draft == .select,now:ProcessInfo.processInfo.systemUptime)
+                    if case .write = draft {
+                        edits.completed(transition:current,selected:false,now:ProcessInfo.processInfo.systemUptime)
                     }
                     // Require a new image and a new command before changing a selection.
                     inputs += 1
@@ -1131,10 +1151,20 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         diagnostics.navigationTimeout()
                         display(SessionNote(.help,"Waiting for the screen to settle."))
                     }
+                    if draft == .select {
+                        guard feedback.pending == nil, transition == current, streaming, !checking,
+                              let frame = model.latestFrame, valid(frame), frame.metadata.receivedAt > lastAction,
+                              let signature = ScreenMatch.signature(frame.image) else {
+                            throw GlideError("Could not verify the draft view.")
+                        }
+                        selectedDraftScreen = signature
+                        edits.completed(transition:current,selected:true,now:ProcessInfo.processInfo.systemUptime)
+                    }
                 }
             } catch {
                 try Task.checkCancellation()
                 edits = DraftEditWindow()
+                selectedDraftScreen = nil
                 if voicemail.pending != nil { abandonBatch = true; voicemail.cancel() }
                 cancelContact()
                 if let delivery = error as? PhoneInputDelivery.Failure {
