@@ -37,6 +37,8 @@ jobs:
       - run: swift test
       - run: swift test --package-path Runtime
       - run: python3 Scripts/test-bootstrap.py
+      - name: Check live control recovery and keyboard safeguards
+        run: bash Scripts/test-live.sh
   ios-build:
     # Compile on GitHub's Xcode 27 image without signing credentials.
     # Deliberately opt-in because macOS minutes may count against the account.
