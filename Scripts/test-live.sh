@@ -8,6 +8,67 @@ cat > "$tmp/main.swift" <<'SWIFT'
 import Foundation
 import CoreGraphics
 import CellUse
+do {
+    var link = LiveControlRecovery()
+    precondition(link.step(now:0,attached:true,healthy:true,busy:false,route:true) == .wait)
+    precondition(link.step(now:1,attached:true,healthy:false,busy:false,route:true) == .fence)
+    precondition(link.blocked && !link.needsHelp(at:4))
+    precondition(link.step(now:2,attached:true,healthy:true,busy:false,route:true) == .restored)
+    precondition(!link.blocked)
+    precondition(link.step(now:3,attached:true,healthy:false,busy:false,route:true) == .fence)
+    precondition(link.step(now:6,attached:true,healthy:false,busy:false,route:true) == .wait)
+    precondition(link.step(now:7,attached:true,healthy:false,busy:false,route:true) == .retire)
+    precondition(link.step(now:8,attached:false,healthy:false,busy:true,route:true) == .wait)
+    precondition(link.step(now:9,attached:false,healthy:false,busy:false,route:false) == .wait)
+    precondition(link.step(now:10,attached:false,healthy:false,busy:false,route:true) == .connect)
+    precondition(link.step(now:11,attached:false,healthy:false,busy:false,route:true) == .wait)
+    precondition(link.step(now:12,attached:false,healthy:false,busy:false,route:true) == .connect)
+    precondition(link.step(now:15,attached:true,healthy:false,busy:false,route:true) == .wait)
+    precondition(link.step(now:16,attached:true,healthy:true,busy:false,route:true) == .restored)
+    precondition(!link.blocked && !link.needsHelp(at:30))
+    precondition(link.step(now:20,attached:false,healthy:false,busy:false,route:true) == .fence)
+    precondition(link.needsHelp(at:40))
+    precondition(link.step(now:65,attached:false,healthy:false,busy:true,route:false) == .expired)
+    print("Live control loss, transient recovery, stale driver, VPN wait, backoff and timeout passed")
+}
+do {
+    let cases: [([String:Any], DraftInput)] = [
+        (["type":"computer.hotkey","keys":["cmd","a"]],.select),
+        (["type":"computer.hotkey","name":"Select All"],.select),
+        (["type":"computer.press","key":"a","modifiers":["Command"]],.select),
+        (["type":"computer.press","key":"Return"],.enter),
+        (["type":"computer.press","key":"enter","count":1],.enter),
+        (["type":"computer.press","key":"deleteBackward"],.backspace)]
+    for (body,key) in cases {
+        let parsed = try DraftInput.parse(body)
+        precondition(parsed == key)
+    }
+    let bad: [[String:Any]] = [
+        ["type":"computer.press","key":"enter","count":true],
+        ["type":"computer.hotkey","keys":["cmd","a"],"clicks":2],
+        ["type":"computer.press","key":"return","modifiers":"shift"],
+        ["type":"computer.press","key":"backspace","character":"x"],
+        ["type":"computer.hotkey","name":"cmd+a","key":"a"]]
+    for body in bad {
+        do { _ = try DraftInput.parse(body); fatalError("Unexpected keyboard combination") } catch {}
+    }
+    let id = UUID()
+    var keys = DraftEditWindow()
+    for key in [DraftInput.enter, .backspace, .select] {
+        keys.completed(transition:id,selected:false,now:1,plain:true)
+        precondition(keys.accept(key,kind:"computer.press",transition:id,now:2))
+        precondition(!keys.accept(key,kind:"computer.press",transition:id,now:3))
+        keys.completed(transition:id,selected:false,now:1,plain:true)
+        precondition(!keys.accept(key,kind:"computer.press",transition:UUID(),now:2))
+        keys.completed(transition:id,selected:false,now:1,plain:true)
+        precondition(!keys.accept(key,kind:"computer.press",transition:id,now:20))
+    }
+    for selected in [true,false] {
+        keys.completed(transition:id,selected:selected,now:1)
+        precondition(!keys.accept(.enter,kind:"computer.press",transition:id,now:2))
+    }
+    print("Keyboard aliases, single-use edits, draft Return rejection and stale field checks passed")
+}
 var cursor = GlideCursor(width:720,height:1500)
 @MainActor func check(_ json:String, _ expected:PhoneAction?) throws {
     let command = try JSONSerialization.jsonObject(with:Data(json.utf8)) as! [String:Any]
