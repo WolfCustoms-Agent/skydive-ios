@@ -177,6 +177,88 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var checking = false
     private var generation = UUID()
     private var device: DeviceSession?
+    @ObservationIgnored private var recovery = LiveControlRecovery()
+    private var lastControlReset = -Double.infinity
+
+    private var failedDriver: DeviceSessionID?
+
+    private func sendControl(_ target: DeviceSession, _ command: DeviceCommand) async throws {
+        do { try await target.command(command) }
+        catch {
+            // Some failed input drivers keep producing healthy screenshots.
+            // Retire that driver, never resubmit a partially delivered action.
+            if !Task.isCancelled, streaming, device?.id == target.id, !recovery.blocked {
+                failedDriver = target.id
+                fenceControl()
+            }
+            throw error
+        }
+    }
+
+    private func fenceControl() {
+        transition = UUID()
+        edits = DraftEditWindow()
+        selectedDraftScreen = nil
+        voicemail.invalidate()
+        launcher.cancelLaunch()
+        cancelContact()
+        cursor = GlideCursor(width:cursor.width,height:cursor.height)
+        frameTime = .distantPast
+        feedback = NavigationFeedback()
+        frameGate.signal()
+    }
+
+    // The live call owns one paired phone. Never fall back to a different
+    // discovery result, restart sharing, or replay commands after a loss.
+    private func superviseControl(_ model: ProbeModel) async -> Bool {
+        guard let original = device else { return false }
+        let now = ProcessInfo.processInfo.systemUptime
+        let attached = model.session
+        guard attached == nil || attached?.device.id == original.device.id else {
+            stop("The connected iPhone changed. Start a new session.", .phoneDisconnected)
+            return false
+        }
+        let frame = model.latestFrame
+        let fresh = frame.map { (0...1.5).contains(-$0.metadata.receivedAt.timeIntervalSinceNow) } ?? false
+        // A live landscape stream is not an outage. Normal portrait guards
+        // remain in force, including on the first frame after replacement.
+        let healthy = model.inputReady && fresh && attached?.id != failedDriver
+            && (attached?.id == original.id || recovery.blocked)
+        let busy = model.connecting || model.closing || model.pairing
+        switch recovery.step(now:now,attached:attached != nil,healthy:healthy,busy:busy,route:model.phoneTunnelReady) {
+        case .wait: break
+        case .fence:
+            fenceControl()
+            issue = nil
+        case .retire:
+            await model.retireLiveControl()
+            return false
+        case .connect:
+            if !model.discoveryActive { model.startDiscovery() }
+            if model.canStart, let target = model.devices.first(where:{
+                $0.id == original.device.id && $0.reachability == .reachable
+            }) {
+                model.connect(to:target)
+            }
+        case .restored:
+            guard let attached else { return false }
+            device = attached
+            failedDriver = nil
+            fenceControl()
+            lastControlReset = now
+            issue = nil
+            shareAfter = Date()
+            refresh.wake(shareAfter)
+            // No command based on an old image may cross the reconnect.
+            feedback.began(at:shareAfter)
+        case .expired:
+            stop("Couldn’t restore phone control. Check your VPN and start again.", .phoneDisconnected)
+            return false
+        }
+        if recovery.needsHelp(at:now) && issue == nil { issue = .touch }
+        return !recovery.blocked
+    }
+
     private var originalSize = CGSize.zero
     @ObservationIgnored private let launcher = PairedLauncher()
     private var failedLaunches = Set<QuickLaunch>()
@@ -235,8 +317,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     }
 
     func resume(_ model: ProbeModel) {
-        guard connected, !leftApp, !armed, !model.backgrounded,
-              let device, model.session?.id == device.id else { return }
+        guard connected, !leftApp, !armed, !model.backgrounded, device != nil else { return }
         transition = UUID()
         needsUnmute = false
         paused = false
@@ -323,6 +404,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         message = "Try Voice Memos with Skydive closed. If that’s silent too, restart your iPhone."
                     }
                 case .noVideo:
+                    if recovery.blocked || ProcessInfo.processInfo.systemUptime - lastControlReset < 6 { continue }
                     stop("Your screen wasn’t sending. Start a new session to retry.", .connectionFailed)
                     return
                 case .restart:
@@ -362,6 +444,8 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     func pause() {
         guard streaming else { return }
+        frameModel?.cancelLiveConnect()
+        recovery = LiveControlRecovery()
         selectedDraftScreen = nil
         voicemail.cancel()
         launcher.cancelLaunch()
@@ -430,9 +514,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         microphone?.isEnabled = false; microphone = nil
         transition = UUID()
         frameGate.signal()
+        frameModel?.cancelLiveConnect()
         frameModel?.liveFrameSignal?.finish()
         frameModel?.liveFrameSignal = nil
-        if let model = frameModel, let id = device?.id {
+        if let model = frameModel, let id = model.session?.id {
             // Stop local capture too. Leave the paired VPN available.
             Task { @MainActor in
                 guard !self.active, model.session?.id == id, !model.closing else { return }
@@ -459,6 +544,9 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             message = "Connect your iPhone in portrait first."; return
         }
         active = true; message = "Connecting…"; device = session
+        recovery = LiveControlRecovery()
+        lastControlReset = -Double.infinity
+        failedDriver = nil
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
@@ -580,6 +668,15 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             var wait = ControlWait()
             for await _ in signals {
                 guard !Task.isCancelled else { return }
+                guard data.readyState == .open else {
+                    stop("Live channel closed.", .channelClosed)
+                    return
+                }
+                guard streaming, leftApp == model.backgrounded, Date() > shareAfter else { continue }
+                guard await superviseControl(model), !Task.isCancelled, streaming else {
+                    wait = ControlWait()
+                    continue
+                }
                 let frame = model.latestFrame
                 let state = GlideControlState.evaluate(
                     sameDevice: device != nil && model.session?.id == device?.id,
@@ -860,7 +957,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
             do {
                 let current = transition
                 guard !abandonBatch else { issue = .oldView; throw GlideError("Action cancelled.") }
-                guard streaming, leftApp == model.backgrounded,
+                guard streaming, !recovery.blocked, failedDriver == nil, arrival >= lastControlReset, leftApp == model.backgrounded,
                       launch != nil || GlideCursor.permitsCommand(body, outsideApp:leftApp) else { throw GlideError("Screen control paused.") }
                 guard feedback.accepts(arrival:arrival,kind:kind) else {
                     issue = .oldView
@@ -881,6 +978,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                       frameTime > threshold else { throw GlideError("Screen changed.") }
                 issue = actionKind == .unknown ? .unsupported : .invalidAction
                 let draft = try DraftInput.parse(body)
+                var plainWrite = false
                 let question = try VoicemailRequest.parse(body,width:cursor.width,height:cursor.height,
                     transition:current,now:ProcessInfo.processInfo.systemUptime)
                 let cancelling = kind == "computer.text" && body["text"] as? String == "[[skydive:cancel-voicemail]]"
@@ -946,7 +1044,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         try Task.checkCancellation()
                         guard transition == current, streaming, leftApp, model.backgrounded, model.inputReady,
                               model.session?.id == device.id else { throw GlideError("Touch interrupted.") }
-                        try await device.command(CellUseRuntime.nativeCommand(event,width:Int(originalSize.width),height:Int(originalSize.height)))
+                        try await sendControl(device,CellUseRuntime.nativeCommand(event,width:Int(originalSize.width),height:Int(originalSize.height)))
                     }
                     try Task.checkCancellation()
                     guard transition == current else { throw GlideError("Touch interrupted.") }
@@ -1004,7 +1102,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                           Date().timeIntervalSince(frameTime) < 1.5, model.latestFrame.map(valid) == true
                     else { throw GlideError("Home unavailable.") }
                     issue = .deliveryFailed
-                    try await device.command(.buttonTap(.home))
+                    try await sendControl(device,.buttonTap(.home))
                     try Task.checkCancellation()
                     inputs += 1
                     lastAction = Date()
@@ -1037,7 +1135,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         }
                         let size = originalSize
                         try await PhoneInputDelivery.deliver(.tap(x:point.x,y:point.y),contextIsValid:validInput,send:{ event in
-                            try await device.command(CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
+                            try await sendControl(device,CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
                         })
                     case .write(let parts):
                         specificHelp = "Typing stopped. Check the draft before continuing."
@@ -1045,7 +1143,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         for part in parts {
                             guard validInput() else { throw GlideError("Draft context changed.") }
                             try await PhoneInputDelivery.deliver(part,contextIsValid:validInput,send:{ event in
-                                try await device.command(CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
+                                try await sendControl(device,CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
                             },sleep:{ delay in try await Task.sleep(for:.seconds(delay * 0.65)) })
                             lastAction = Date()
                             refresh.wake(lastAction)
@@ -1055,22 +1153,29 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                             guard validInput() else { throw GlideError("Draft view unavailable.") }
                         }
                     case .select:
+                        if let reference = selectedDraftScreen {
+                            guard let frame = model.latestFrame, let currentView = ScreenMatch.signature(frame.image),
+                                  ScreenMatch.compare(reference,currentView).matches else {
+                                throw GlideError("Text field changed.")
+                            }
+                        }
                         selectedDraftScreen = nil
                         specificHelp = "I couldn’t select the draft. Check that the message box has focus."
-                        try await device.command(.keyTap(.character("a"),modifiers:.command))
-                    case .backspace:
-                        specificHelp = "The draft view changed. Recheck the highlighted text before clearing it."
+                        try await sendControl(device,.keyTap(.character("a"),modifiers:.command))
+                    case .backspace, .enter:
+                        specificHelp = "The text field changed. Recheck the selection before continuing."
                         guard let reference = selectedDraftScreen, let frame = model.latestFrame,
                               let signature = ScreenMatch.signature(frame.image),
                               ScreenMatch.compare(reference,signature).matches else {
                             throw GlideError("Draft selection changed.")
                         }
                         selectedDraftScreen = nil
-                        try await device.command(.keyTap(.delete,modifiers:[]))
+                        try await sendControl(device,.keyTap(draft == .enter ? .return : .delete,modifiers:[]))
                     }
                     try Task.checkCancellation()
                     guard transition == current, streaming, !checking else { throw GlideError("Draft cancelled.") }
                     if case .write = draft {
+                        selectedDraftScreen = nil
                         edits.completed(transition:current,selected:false,now:ProcessInfo.processInfo.systemUptime)
                     }
                     // Require a new image and a new command before changing a selection.
@@ -1121,12 +1226,17 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         model.session?.id == device.id && Date().timeIntervalSince(self.frameTime) < 1.5 &&
                         model.latestFrame.map(self.valid) == true
                     },send:{ event in
-                        try await device.command(CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
+                        try await sendControl(device,CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
                     },sleep:{ delay in try await Task.sleep(for:.seconds(delay * pace)) })
                     try Task.checkCancellation()
                     inputs += 1; lastAction = Date()
+                    if case .typeText = action, kind == "computer.text", transition == current {
+                        plainWrite = true
+                        navigated = true
+                    }
                 }
                 try Task.checkCancellation()
+                if recovery.blocked || arrival < lastControlReset { throw GlideError("Control interrupted.") }
                 let outcome: GlideReport.Result = unconfirmed ? .deliveryFailed : (inputs > before ? .accepted : .processed)
                 diagnostics.record(actionKind,outcome,since:began,arrival:arrival,scroll:scrollStep,
                                    link:linkPath,pickupMs:pickupMs,serviceMs:serviceMs)
@@ -1151,21 +1261,27 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                         diagnostics.navigationTimeout()
                         display(SessionNote(.help,"Waiting for the screen to settle."))
                     }
-                    if draft == .select {
-                        guard feedback.pending == nil, transition == current, streaming, !checking,
-                              let frame = model.latestFrame, valid(frame), frame.metadata.receivedAt > lastAction,
-                              let signature = ScreenMatch.signature(frame.image) else {
+                    if draft == .select || plainWrite {
+                        if feedback.pending == nil, transition == current, streaming, !checking,
+                           let frame = model.latestFrame, valid(frame), frame.metadata.receivedAt > lastAction,
+                           let signature = ScreenMatch.signature(frame.image) {
+                            selectedDraftScreen = signature
+                            edits.completed(transition:current,selected:!plainWrite,
+                                            now:ProcessInfo.processInfo.systemUptime,plain:plainWrite)
+                        } else if !plainWrite {
                             throw GlideError("Could not verify the draft view.")
                         }
-                        selectedDraftScreen = signature
-                        edits.completed(transition:current,selected:true,now:ProcessInfo.processInfo.systemUptime)
                     }
                 }
             } catch {
                 try Task.checkCancellation()
                 edits = DraftEditWindow()
                 selectedDraftScreen = nil
-                if voicemail.pending != nil { abandonBatch = true; voicemail.cancel() }
+                if voicemail.pending != nil {
+                    abandonBatch = true
+                    if recovery.blocked || arrival < lastControlReset { voicemail.invalidate() }
+                    else { voicemail.cancel() }
+                }
                 cancelContact()
                 if let delivery = error as? PhoneInputDelivery.Failure {
                     switch delivery {

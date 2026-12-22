@@ -1,4 +1,5 @@
 import Foundation
+import CoreFoundation
 import CoreGraphics
 import CellUse
 
@@ -177,6 +178,50 @@ enum GlideControlState: Equatable {
     }
 }
 
+// Inspired by Mobile Dive's supervision of local controls. DeviceHub ties
+// frames and HID to one session, so only that session is replaced. The
+// WebRTC call and its command receipts survive. All times are monotonic.
+struct LiveControlRecovery {
+    enum Step { case wait, fence, retire, connect, restored, expired }
+    private var lostAt: Double?
+    private var nextAttempt = 0.0
+    private var retryDelay = 2.0
+    private var unreadySince: Double?
+    var blocked: Bool { lostAt != nil }
+    func needsHelp(at now: Double) -> Bool { lostAt.map { now - $0 >= 20 } ?? false }
+
+    mutating func step(now: Double, attached: Bool, healthy: Bool, busy: Bool, route: @autoclosure () -> Bool) -> Step {
+        if healthy && attached {
+            guard blocked else { return .wait }
+            self = Self()
+            return .restored
+        }
+        guard let lostAt else {
+            self.lostAt = now
+            unreadySince = attached ? now : nil
+            nextAttempt = now + 0.5
+            return .fence
+        }
+        if now - lostAt >= 45 { return .expired }
+        if !attached { unreadySince = nil }
+        guard !busy else { return .wait }
+        if attached {
+            if unreadySince == nil { unreadySince = now }
+            guard now - (unreadySince ?? now) >= 4 else { return .wait }
+            unreadySince = nil
+            return .retire
+        }
+        guard now >= nextAttempt else { return .wait }
+        guard route() else {
+            nextAttempt = now + 1
+            return .wait
+        }
+        nextAttempt = now + retryDelay
+        retryDelay = min(12, retryDelay * 2)
+        return .connect
+    }
+}
+
 // A screenshot can still be in flight when a swipe ends. Require the prior
 // capture to have arrived after lift, and allow the page animation to settle.
 // Reject commands already queued against the old view, even in the same batch.
@@ -291,18 +336,53 @@ struct VoicemailRequest {
 // Draft controls are separate from normal typing, keyboard shortcuts and replies.
 // Validate the entire payload before the first character reaches the phone.
 enum DraftInput: Equatable {
-    case focus, write([PhoneAction]), select, backspace
+    case focus, write([PhoneAction]), select, backspace, enter
+
+    // Normalize the two event forms without allowing arbitrary shortcuts,
+    // repeated keys, or a second command hidden in a key event.
+    private static func keyboard(_ body: [String:Any]) throws -> Self? {
+        let invalid = GlideError("Unsupported keyboard edit.")
+        let raw: [String]
+        if let keys = body["keys"] as? [String] { raw = keys }
+        else if let key = (body["key"] ?? body["name"]) as? String { raw = [key] }
+        else { return nil }
+        let words = raw.map { $0.lowercased() }
+        let command = ["cmd","command","meta","⌘"]
+        let modifiers: [String]
+        if let names = body["modifiers"] as? [String] { modifiers = names.map { $0.lowercased() } }
+        else if let name = body["modifiers"] as? String { modifiers = [name.lowercased()] }
+        else if body["modifiers"] == nil { modifiers = [] }
+        else { throw invalid }
+        let key: Self
+        if words == ["a"], modifiers.count == 1, command.contains(modifiers[0]) {
+            key = .select
+        } else if words.count == 2, command.contains(words[0]), words[1] == "a", modifiers.isEmpty {
+            key = .select
+        } else {
+            guard words.count == 1 else { throw invalid }
+            switch words[0] {
+            case "cmd+a","command+a","meta+a","⌘a","select_all","select all","selectall": key = .select
+            case "backspace","deletebackward","⌫": key = .backspace
+            case "enter","return","keypadenter","↵","⏎": key = .enter
+            default: return nil
+            }
+            guard modifiers.isEmpty else { throw invalid }
+        }
+        guard ["key","name","keys"].filter({ body[$0] != nil }).count == 1,
+              body.keys.allSatisfy({ ["type","name","key","keys","modifiers","count","clicks"].contains($0) }),
+              ["count","clicks"].allSatisfy({ field in
+                  guard let value = body[field] else { return true }
+                  guard let n = value as? NSNumber else { return false }
+                  return CFGetTypeID(n) != CFBooleanGetTypeID() && n.doubleValue == 1
+              })
+        else { throw invalid }
+        return key
+    }
 
     static func parse(_ body: [String:Any]) throws -> Self? {
         let invalid = GlideError("Unsupported draft edit.")
         let kind = body["type"] as? String
-        if kind == "computer.press", (body["key"] as? String)?.lowercased() == "backspace" {
-            guard body["character"] == nil, body["keys"] == nil, body["text"] == nil,
-                  body["count"] == nil || body["count"] as? Int == 1,
-                  body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true
-            else { throw invalid }
-            return .backspace
-        }
+        if kind == "computer.press" || kind == "computer.hotkey" { return try keyboard(body) }
         guard kind == "computer.text", let text = body["text"] as? String else { return nil }
         let prefix = "[[skydive:draft:"
         guard text.hasPrefix(prefix) || text == "[[skydive:select-draft]]" || text == MessageComposer.command else { return nil }
@@ -328,13 +408,13 @@ enum DraftInput: Equatable {
     }
 }
 
-// No text, identifiers of recipients or screenshots are kept. Only a successful
-// draft write can arm a selection, and a fresh, separate command must follow it.
+// The draft path still requires selection before deletion and never permits
+// Return. Plain field keys require a recent write and the same screen.
 struct DraftEditWindow {
-    private var state: (transition: UUID, selected: Bool, until: Double)?
+    private var state: (transition: UUID, selected: Bool, plain: Bool, until: Double)?
 
-    mutating func completed(transition: UUID, selected: Bool, now: Double) {
-        state = (transition,selected,now + (selected ? 18 : 60))
+    mutating func completed(transition: UUID, selected: Bool, now: Double, plain: Bool = false) {
+        state = (transition,selected,plain,now + (selected || plain ? 18 : 60))
     }
 
     mutating func accept(_ input: DraftInput?, kind: String?, transition: UUID, now: Double,
@@ -342,9 +422,11 @@ struct DraftEditWindow {
         if kind == "computer.inspect" || kind == "computer.wait" || kind == "computer.sleep" { return true }
         if kind == "computer.move" && pointerIsIdle { return true }
         defer { state = nil }
-        guard input == .select || input == .backspace else { return true }
+        guard input == .select || input == .backspace || input == .enter else { return true }
         guard let state, transition == state.transition, now <= state.until else { return false }
-        return state.selected == (input == .backspace)
+        if input == .enter { return state.plain && !state.selected }
+        if input == .backspace { return state.plain || state.selected }
+        return !state.selected
     }
 }
 

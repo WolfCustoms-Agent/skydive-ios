@@ -525,6 +525,20 @@ final class ProbeModel {
         }
     }
 
+    // Discard a stalled screenshot/HID session without tearing down the
+    // voice call, changing pairing, or starting another VPN.
+    func retireLiveControl() async {
+        guard liveFrameSignal != nil, !closing, hasSession, !extendedRun else { return }
+        eventsTask?.cancel()
+        await closeSession(generation:evidence.generation)
+    }
+
+    func cancelLiveConnect() {
+        guard liveFrameSignal != nil, connecting else { return }
+        connectTask?.cancel()
+        connecting = false
+    }
+
     func connect(to device: DeviceSummary, extended: Bool = false) {
         guard canStart, let client else { return }
         guard discoveryActive,
