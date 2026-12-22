@@ -3,10 +3,14 @@ set -eu
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-swiftc -swift-version 6 -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift -o "$tmp/libCellUse.dylib" -emit-module-path "$tmp/CellUse.swiftmodule"
+lib=libCellUse.dylib
+if [[ $(uname -s) == Linux ]]; then lib=libCellUse.so; fi
+swiftc -swift-version 6 -emit-module -emit-library -module-name CellUse Sources/CellUse/*.swift -o "$tmp/$lib" -emit-module-path "$tmp/CellUse.swiftmodule"
 cat > "$tmp/main.swift" <<'SWIFT'
 import Foundation
+#if canImport(CoreGraphics)
 import CoreGraphics
+#endif
 import CellUse
 do {
     var link = LiveControlRecovery()
@@ -189,6 +193,28 @@ do {
     precondition(!edits.accept(erase,kind:"computer.press",transition:session,now:30))
     print("Draft text validation, chunks, selection, single Backspace and expired edits passed")
 }
+SWIFT
+# Run the same control tests without the Apple-only Keychain and UI code.
+# Foundation supplies CGRect and CGPoint on Linux. Keep the production error
+# and voicemail instructions in the fixture so their behavior is tested too.
+if [[ $lib == libCellUse.so ]]; then
+    app=Examples/CellUseDemo
+    swiftc -frontend -parse "$app"/{GlideCommands,GlideAccount,GlideLive,ProbeModel}.swift
+    sed '/^import CoreGraphics$/d' "$app/GlideCommands.swift" > "$tmp/commands.swift"
+    {
+        echo 'import Foundation'
+        sed -n '/^struct GlideError:/,/^}/p' "$app/GlideAccount.swift"
+        echo 'enum GlideAccount {'
+        sed -n '/^    nonisolated static func voicemailInstructions(/,/^    }/p' "$app/GlideAccount.swift"
+        echo '}'
+    } > "$tmp/account.swift"
+    swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" \
+        "$tmp/commands.swift" "$tmp/account.swift" "$tmp/main.swift" -o "$tmp/check"
+    "$tmp/check"
+    exit 0
+fi
+
+cat >> "$tmp/main.swift" <<'SWIFT'
 for (magnitude, distance) in [(1.0,0.08),(3,0.08),(4,0.25),(8,0.25),(12,0.25),(13,0.64),(1000,0.64)] {
     for delta in [magnitude,-magnitude] {
         guard case let .swipe(_, start, _, end, _) = try cursor.decode(["type":"computer.scroll","dy":delta]) else { fatalError() }
