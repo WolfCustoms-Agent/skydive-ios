@@ -342,10 +342,13 @@ enum DraftInput: Equatable {
     // repeated keys, or a second command hidden in a key event.
     private static func keyboard(_ body: [String:Any]) throws -> Self? {
         let invalid = GlideError("Unsupported keyboard edit.")
+        let fields = ["key","name","keys","character"].filter { body[$0] != nil }
+        guard fields.count == 1 else { throw invalid }
+        if fields[0] == "character" { return nil }
         let raw: [String]
         if let keys = body["keys"] as? [String] { raw = keys }
         else if let key = (body["key"] ?? body["name"]) as? String { raw = [key] }
-        else { return nil }
+        else { throw invalid }
         let words = raw.map { $0.lowercased() }
         let command = ["cmd","command","meta","⌘"]
         let modifiers: [String]
@@ -368,8 +371,7 @@ enum DraftInput: Equatable {
             }
             guard modifiers.isEmpty else { throw invalid }
         }
-        guard ["key","name","keys"].filter({ body[$0] != nil }).count == 1,
-              body.keys.allSatisfy({ ["type","name","key","keys","modifiers","count","clicks"].contains($0) }),
+        guard body.keys.allSatisfy({ ["type","name","key","keys","modifiers","count","clicks"].contains($0) }),
               ["count","clicks"].allSatisfy({ field in
                   guard let value = body[field] else { return true }
                   guard let n = value as? NSNumber else { return false }
