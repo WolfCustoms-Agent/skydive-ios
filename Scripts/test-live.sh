@@ -110,6 +110,58 @@ do {
     print("Apple Messages and Messenger composer targeting, recipient exclusion and ambiguous hints passed")
 }
 do {
+    let command = ["type":"computer.text","text":MessageComposer.newCommand]
+    let focus = try DraftInput.parse(command)
+    precondition(focus == .focusNew && QuickLaunch.parse(command) == nil)
+    rejected(command)
+    do {
+        _ = try DraftInput.parse(["type":"computer.text","text":MessageComposer.newCommand,"key":"return"])
+        fatalError("Unvalidated new-message shortcut")
+    } catch {}
+    func line(_ text:String,_ x:Double,_ y:Double,_ c:Float = 0.95) -> MessageComposer.Label {
+        .init(text:text,confidence:c,box:CGRect(x:x,y:y,width:0.13,height:0.018))
+    }
+    let title = line("New Message",0.38,0.08), to = line("To:",0.04,0.15)
+    let selected = [title,to,line("Sample Contact",0.22,0.15)]
+    let hint = line("i Message",0.19,0.57,0.52)
+    precondition(MessageComposer.isNewMessage(selected))
+    precondition(MessageComposer.newField([title,to,hint]) == nil)
+    precondition(MessageComposer.newField(selected) == nil)
+    precondition(MessageComposer.newField(selected+[line("Suggestions",0.12,0.32),hint]) == nil)
+    precondition(MessageComposer.newField(selected+[line("Sample Contact",0.12,0.24),hint]) == nil)
+    precondition(MessageComposer.newField(selected+[line("iMessage",0.15,0.22)]) == nil)
+    precondition(MessageComposer.newField(selected+[hint,line("Text Message",0.20,0.89)]) == nil)
+    precondition(MessageComposer.newField(selected+[line("iMessage",0.20,0.6,0.22)]) == nil)
+    let first = MessageComposer.newField([title,line("To: Sample Contact",0.04,0.15),
+                                         line("Text Message • RCS",0.19,0.88)])!
+    let moved = MessageComposer.newField(selected+[hint])!
+    let switched = MessageComposer.newField([title,line("To: Different Person",0.04,0.15),hint])!
+    var retry = NewMessageAttempt()
+    precondition(retry.nextTap(first) == first.point && retry.nextTap(moved) == moved.point)
+    precondition(retry.nextTap(moved) == nil && !retry.accept(switched))
+    var change = NewMessageAttempt()
+    precondition(change.nextTap(first) != nil && change.nextTap(switched) == nil)
+    print("New Message recipient, suggestions, moving field, retry limit and changed recipient passed")
+}
+do {
+    func stroke(_ columns: Range<Int>, _ rows: Range<Int>, gray: Bool = false) -> Bool {
+        var pixels = [UInt8](repeating:255,count:40*64*4)
+        for x in columns {
+            for y in rows {
+                let i = (y*40+x)*4
+                pixels[i] = 0
+                pixels[i+1] = gray ? 0 : 110
+                pixels[i+2] = gray ? 0 : 255
+            }
+        }
+        return MessageComposer.hasCaret(rgba:pixels,width:40,height:64)
+    }
+    precondition(!stroke(0..<0,0..<0) && stroke(19..<22,16..<49))
+    precondition(!stroke(19..<22,16..<49,gray:true) && !stroke(18..<21,12..<19))
+    precondition(!stroke(3..<37,15..<51) && !stroke(18..<21,0..<24))
+    print("Message body cursor, blink gap, text, colored icon and clipped line checks passed")
+}
+do {
     let transition = UUID()
     let question = ["type":"computer.text","text":"[[skydive:ask-voicemail:360:750]]"]
     let prompt = try VoicemailRequest.parse(question,width:720,height:1500,transition:transition,now:1)!
@@ -199,7 +251,7 @@ SWIFT
 # and voicemail instructions in the fixture so their behavior is tested too.
 if [[ $lib == libCellUse.so ]]; then
     app=Examples/CellUseDemo
-    swiftc -frontend -parse "$app"/{GlideCommands,GlideAccount,GlideLive,ProbeModel}.swift
+    swiftc -frontend -parse "$app"/{GlideCommands,GlideAccount,GlideLive,LiveAssistance,MessageFocus,ProbeModel}.swift
     sed '/^import CoreGraphics$/d' "$app/GlideCommands.swift" > "$tmp/commands.swift"
     {
         echo 'import Foundation'
@@ -209,7 +261,7 @@ if [[ $lib == libCellUse.so ]]; then
         echo '}'
     } > "$tmp/account.swift"
     swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" \
-        "$tmp/commands.swift" "$tmp/account.swift" "$tmp/main.swift" -o "$tmp/check"
+        "$tmp/commands.swift" "$app/MessageFocus.swift" "$tmp/account.swift" "$tmp/main.swift" -o "$tmp/check"
     "$tmp/check"
     exit 0
 fi
@@ -522,5 +574,5 @@ precondition(dispatch.canPublishWaveform(now:15.0,feedback:nil,sharingActive:tru
 dispatch.finishLoop(generation:wavePlan.generation) // Stale generation is ignored.
 print("Island routing, privacy, repeated answers, async storage, fast-path dispatch and priority scheduling passed")
 SWIFT
-swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" Examples/SharedBrand/SessionNote.swift Examples/CellUseDemo/{GlideAccount,AccountUsage,GlideCommands,BrowserLogin,ReplyPipeline}.swift "$tmp/main.swift" -o "$tmp/check"
+swiftc -swift-version 6 -I "$tmp" -L "$tmp" -lCellUse -Xlinker -rpath -Xlinker "$tmp" Examples/SharedBrand/SessionNote.swift Examples/CellUseDemo/{GlideAccount,AccountUsage,GlideCommands,MessageFocus,BrowserLogin,ReplyPipeline}.swift "$tmp/main.swift" -o "$tmp/check"
 "$tmp/check" "$tmp/reply-store"
