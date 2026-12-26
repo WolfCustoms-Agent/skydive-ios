@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreML
 import Foundation
 import PhoneProbeCore
 @preconcurrency import Speech
@@ -7,22 +8,47 @@ import Vision
 extension MessageComposer {
     // Vision returns bottom-left boxes. Preserve the captured frame's coordinate
     // system and do not retain recognized text after picking the target.
-    static func locate(in image: CGImage) async throws -> CGPoint? {
-        try await Task.detached(priority:.userInitiated) { () -> CGPoint? in
+    static func read(_ image: CGImage) async throws -> [Label] {
+        try await Task.detached(priority:.userInitiated) { () -> [Label] in
             let request = VNRecognizeTextRequest()
             request.recognitionLevel = .accurate
+            request.minimumTextHeight = 0.006
             request.usesLanguageCorrection = false
             request.recognitionLanguages = ["en-US"]
-            request.customWords = ["iMessage","RCS","SMS","Aa"]
+            request.customWords = ["iMessage","Text Message","RCS","SMS","Aa"]
+            // Messages is in front while this runs. Avoid GPU work in the
+            // background, as in CalculatorOCR.
+            for (stage, devices) in try request.supportedComputeStageDevices {
+                if let cpu = devices.first(where: { if case .cpu = $0 { true } else { false } }) {
+                    request.setComputeDevice(cpu, for:stage)
+                }
+            }
             try VNImageRequestHandler(cgImage:image).perform([request])
-            let labels = (request.results ?? []).compactMap { item -> Label? in
+            return (request.results ?? []).compactMap { item -> Label? in
                 guard let candidate = item.topCandidates(1).first else { return nil }
                 let b = item.boundingBox
                 return Label(text:candidate.string,confidence:candidate.confidence,
                              box:CGRect(x:b.minX,y:1-b.maxY,width:b.width,height:b.height))
             }
-            return target(labels)
         }.value
+    }
+
+    static func caret(in image: CGImage, near box: CGRect) -> Bool {
+        let h = min(0.064,max(0.04,box.height * 2.5))
+        let area = CGRect(x:box.minX-0.035,y:box.midY-h/2,width:0.07,height:h)
+            .applying(CGAffineTransform(scaleX:CGFloat(image.width),y:CGFloat(image.height))).integral
+        guard let crop = image.cropping(to:area) else { return false }
+        let width = crop.width, height = crop.height
+        var bytes = [UInt8](repeating:0,count:width*height*4)
+        let drawn = bytes.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data:buffer.baseAddress,width:width,height:height,
+                bitsPerComponent:8,bytesPerRow:width*4,space:CGColorSpaceCreateDeviceRGB(),
+                bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+            else { return false }
+            context.draw(crop,in:CGRect(x:0,y:0,width:width,height:height))
+            return true
+        }
+        return drawn && hasCaret(rgba:bytes,width:width,height:height)
     }
 }
 

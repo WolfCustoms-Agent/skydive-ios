@@ -276,7 +276,8 @@ struct NavigationFeedback {
 // Only match a unique lower composer hint. Focus and typing are separate turns.
 enum MessageComposer {
     static let command = "[[skydive:focus-message]]"
-    struct Label {
+    static let newCommand = "[[skydive:focus-new-message]]"
+    struct Label: Sendable {
         let text: String
         let confidence: Float
         let box: CGRect  // Normalized, top left
@@ -336,7 +337,7 @@ struct VoicemailRequest {
 // Draft controls are separate from normal typing, keyboard shortcuts and replies.
 // Validate the entire payload before the first character reaches the phone.
 enum DraftInput: Equatable {
-    case focus, write([PhoneAction]), select, backspace, enter
+    case focus, focusNew, write([PhoneAction]), select, backspace, enter
 
     // Normalize the two event forms without allowing arbitrary shortcuts,
     // repeated keys, or a second command hidden in a key event.
@@ -387,10 +388,12 @@ enum DraftInput: Equatable {
         if kind == "computer.press" || kind == "computer.hotkey" { return try keyboard(body) }
         guard kind == "computer.text", let text = body["text"] as? String else { return nil }
         let prefix = "[[skydive:draft:"
-        guard text.hasPrefix(prefix) || text == "[[skydive:select-draft]]" || text == MessageComposer.command else { return nil }
+        guard text.hasPrefix(prefix) || text == "[[skydive:select-draft]]" ||
+              text == MessageComposer.command || text == MessageComposer.newCommand else { return nil }
         guard body["modifiers"] == nil || (body["modifiers"] as? [Any])?.isEmpty == true,
               body["key"] == nil, body["keys"] == nil, body["character"] == nil else { throw invalid }
         if text == MessageComposer.command { return .focus }
+        if text == MessageComposer.newCommand { return .focusNew }
         if text == "[[skydive:select-draft]]" { return .select }
         guard text.hasSuffix("]]") else { throw invalid }
         let value = String(text.dropFirst(prefix.count).dropLast(2))

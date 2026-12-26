@@ -197,6 +197,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
 
     private func fenceControl() {
         transition = UUID()
+        if case .ready = newBody { newBody = .needsFocus }
         edits = DraftEditWindow()
         selectedDraftScreen = nil
         voicemail.invalidate()
@@ -274,6 +275,13 @@ private final class Events: NSObject, RTCDataChannelDelegate {
     private var feedback = NavigationFeedback()
     @ObservationIgnored private var refresh = ScreenRefresh()
     @ObservationIgnored private var edits = DraftEditWindow()
+    // A failed attempt remains closed to text. Do not replay a draft or send
+    // probe characters to discover which field has the keyboard.
+    private enum NewBody {
+        case idle, needsFocus
+        case ready(UUID, Date, CGRect, ScreenMatch.Signature)
+    }
+    @ObservationIgnored private var newBody = NewBody.idle
     @ObservationIgnored private var selectedDraftScreen: ScreenMatch.Signature?
     @ObservationIgnored private let voicemail = VoicemailCheck()
     private var voicemailEnabled = false
@@ -550,6 +558,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         frameModel = model
         origin = ProcessInfo.processInfo.systemUptime
         failedInputs = 0; frameTime = .distantPast; lastAction = .distantPast
+        newBody = .idle
         failedLaunches.removeAll()
         leftApp = false; checking = false; inputs = 0; receipts.removeAll()
         originalSize = CGSize(width:frame.image.width,height:frame.image.height)
@@ -855,6 +864,98 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         f.image.height == Int(originalSize.height) && (0...1.5).contains(-f.metadata.receivedAt.timeIntervalSinceNow)
     }
 
+    // Keep the visual comparison thresholds for a dark Messages background.
+    // Polarity changes no pixel differences. Never change the shared guard for
+    // voicemail, selection, or other operations.
+    private func bodySignature(_ image: CGImage) -> ScreenMatch.Signature? {
+        guard let s = ScreenMatch.signature(image) else { return nil }
+        guard s.pixels.filter({ $0 > 180 }).count < 100 else { return s }
+        return .init(imageWidth:s.imageWidth,imageHeight:s.imageHeight,pixels:s.pixels.map { 255 - $0 })
+    }
+
+    // The cursor blinks. Sample successive local frames without sending typing,
+    // holding a pointer down, or asking the voice model to spend another turn.
+    private func bodyCursor(_ box: CGRect, reference: ScreenMatch.Signature, model: ProbeModel,
+                            validInput: @MainActor () -> Bool) async throws -> Bool {
+        let end = ContinuousClock.now.advanced(by:.milliseconds(780))
+        var seen = Date.distantPast
+        repeat {
+            try Task.checkCancellation()
+            guard validInput(), let frame = model.latestFrame else { throw GlideError("Message view expired.") }
+            if frame.metadata.receivedAt > seen {
+                seen = frame.metadata.receivedAt
+                guard let now = bodySignature(frame.image), ScreenMatch.compare(reference,now).matches else { return false }
+                if MessageComposer.caret(in:frame.image,near:box) { return true }
+            }
+            try await Task.sleep(for:.milliseconds(90))
+        } while ContinuousClock.now < end
+        return false
+    }
+
+    private func focusMessage(new: Bool, model: ProbeModel, device: DeviceSession,
+                              validInput: @MainActor @Sendable () -> Bool) async throws {
+        var checkingNew = new
+        if new { newBody = .needsFocus }
+        var attempt = NewMessageAttempt()
+        var after = Date.distantPast
+        let size = originalSize
+        let end = ContinuousClock.now.advanced(by:.seconds(5))
+        for index in 0..<4 {
+            if index > 0 {
+                try await Task.sleep(for:.milliseconds(180))
+                refresh.wake(Date())
+                try await frameGate.wait(until:min(end,ContinuousClock.now.advanced(by:.milliseconds(1100)))) {
+                    (frameTime <= lastAction || (model.latestFrame?.metadata.receivedAt ?? .distantPast) <= after)
+                        && streaming && !checking
+                }
+            }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < end, validInput(), let frame = model.latestFrame,
+                  frame.metadata.receivedAt > after else { throw GlideError("Message view expired.") }
+            after = frame.metadata.receivedAt
+            let labels = try await MessageComposer.read(frame.image)
+            try Task.checkCancellation()
+            if MessageComposer.isNewMessage(labels) { checkingNew = true; newBody = .needsFocus }
+            guard validInput(), let latest = model.latestFrame, ContinuousClock.now < end else {
+                throw GlideError("Message view changed.")
+            }
+            let point: CGPoint
+            if checkingNew {
+                guard let field = MessageComposer.newField(labels) else { continue }
+                guard attempt.accept(field) else { throw GlideError("Recipient changed.") }
+                guard let reference = bodySignature(frame.image), let now = bodySignature(latest.image),
+                      ScreenMatch.compare(reference,now).matches else { continue }
+                let focused: Bool
+                if index == 0 {
+                    focused = MessageComposer.caret(in:latest.image,near:field.box)
+                } else {
+                    focused = try await bodyCursor(field.box,reference:reference,model:model,validInput:validInput)
+                }
+                guard validInput(), let fresh = model.latestFrame, let view = bodySignature(fresh.image),
+                      ScreenMatch.compare(reference,view).matches else { continue }
+                if focused {
+                    newBody = .ready(transition,Date().addingTimeInterval(18),field.box,view)
+                    return
+                }
+                guard ContinuousClock.now < end, index < 3, let tap = attempt.nextTap(field) else { break }
+                point = tap
+            } else {
+                guard let target = MessageComposer.target(labels),
+                      let reference = ScreenMatch.signature(frame.image), let now = ScreenMatch.signature(latest.image),
+                      ScreenMatch.compare(reference,now).matches else { continue }
+                point = target
+            }
+            try await PhoneInputDelivery.deliver(.tap(x:point.x,y:point.y),contextIsValid:validInput,send:{ event in
+                try await sendControl(device,CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
+            })
+            if !checkingNew { newBody = .idle; return }
+            lastAction = Date()
+            after = lastAction
+            refresh.wake(lastAction)
+        }
+        throw GlideError("Could not verify the message body cursor.")
+    }
+
     private func receive(_ bytes: Data, _ model: ProbeModel, arrival: Double) async throws {
         failure = .invalidEvent
         guard let event = try JSONSerialization.jsonObject(with:bytes) as? [String:Any] else { return }
@@ -864,6 +965,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
         }
         switch event["type"] as? String {
         case "computer.safety.started":
+            if case .ready = newBody { newBody = .needsFocus }
             edits = DraftEditWindow()
             selectedDraftScreen = nil
             voicemail.invalidate(); cancelContact(); checking = true; return
@@ -978,6 +1080,10 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                       frameTime > threshold else { throw GlideError("Screen changed.") }
                 issue = actionKind == .unknown ? .unsupported : .invalidAction
                 let draft = try DraftInput.parse(body)
+                if draft == .focusNew || draft == .focus {
+                    abandonBatch = true
+                    if draft == .focusNew { newBody = .needsFocus }
+                }
                 var plainWrite = false
                 let question = try VoicemailRequest.parse(body,width:cursor.width,height:cursor.height,
                     transition:current,now:ProcessInfo.processInfo.systemUptime)
@@ -1084,7 +1190,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     guard opened || path.needsVerification else { throw GlideError("Use visual navigation.") }
                     // A timed-out request may still have foregrounded the app.
                     // Keep the navigation fence until a post-launch image is sent.
-                    if opened { inputs += 1 }
+                    if opened { inputs += 1; newBody = .idle }
                     else {
                         unconfirmed = true
                         failedInputs += 1
@@ -1103,6 +1209,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     else { throw GlideError("Home unavailable.") }
                     issue = .deliveryFailed
                     try await sendControl(device,.buttonTap(.home))
+                    newBody = .idle
                     try Task.checkCancellation()
                     inputs += 1
                     lastAction = Date()
@@ -1123,21 +1230,32 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     guard validInput() else { throw GlideError("Draft input unavailable.") }
                     issue = .deliveryFailed
                     switch draft {
-                    case .focus:
-                        specificHelp = "Check the recipient. I couldn’t find one empty message box."
-                        guard let f = model.latestFrame, valid(f),
-                              let reference = ScreenMatch.signature(f.image),
-                              let point = try await MessageComposer.locate(in:f.image),
-                              validInput(), let latest = model.latestFrame,
-                              let now = ScreenMatch.signature(latest.image),
-                              ScreenMatch.compare(reference,now).matches else {
-                            throw GlideError("Composer changed or unclear.")
-                        }
-                        let size = originalSize
-                        try await PhoneInputDelivery.deliver(.tap(x:point.x,y:point.y),contextIsValid:validInput,send:{ event in
-                            try await sendControl(device,CellUseRuntime.nativeCommand(event,width:Int(size.width),height:Int(size.height)))
-                        })
+                    case .focus, .focusNew:
+                        specificHelp = "Check that the recipient is selected. I couldn’t focus the empty message box."
+                        try await focusMessage(new:draft == .focusNew,model:model,device:device,validInput:validInput)
                     case .write(let parts):
+                        switch newBody {
+                        case .idle:
+                            // A draft can arrive without a preceding focus command.
+                            // Preserve existing drafts, but never treat the open
+                            // recipient keyboard as proof of a focused empty body.
+                            guard let frame = model.latestFrame else { throw GlideError("Draft view unavailable.") }
+                            let labels = try await MessageComposer.read(frame.image)
+                            guard validInput() else { throw GlideError("Draft view changed.") }
+                            if MessageComposer.isNewMessage(labels) &&
+                                (MessageComposer.newField(labels) != nil || MessageComposer.target(labels) != nil) {
+                                newBody = .needsFocus
+                                specificHelp = "Focus the new message body before drafting."
+                                throw GlideError("New message needs focus.")
+                            }
+                        case .needsFocus, .ready:
+                            let pending = newBody
+                            newBody = .needsFocus
+                            specificHelp = "The message cursor moved. Recheck the recipient and focus the body again."
+                            guard case let .ready(id,until,box,reference) = pending, id == current, Date() <= until,
+                                  try await bodyCursor(box,reference:reference,model:model,validInput:validInput),
+                                  validInput(), Date() <= until else { throw GlideError("Message focus expired.") }
+                        }
                         specificHelp = "Typing stopped. Check the draft before continuing."
                         let size = originalSize
                         for part in parts {
@@ -1175,6 +1293,7 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     try Task.checkCancellation()
                     guard transition == current, streaming, !checking else { throw GlideError("Draft cancelled.") }
                     if case .write = draft {
+                        newBody = .idle
                         selectedDraftScreen = nil
                         edits.completed(transition:current,selected:false,now:ProcessInfo.processInfo.systemUptime)
                     }
@@ -1183,6 +1302,12 @@ private final class Events: NSObject, RTCDataChannelDelegate {
                     lastAction = Date()
                     navigated = true
                 } else if let action = try cursor.decode(body) {
+                    if case .typeText = action {
+                        guard case .idle = newBody else {
+                            specificHelp = "Use the verified message body to draft text."
+                            throw GlideError("Unverified text entry.")
+                        }
+                    } else if case .ready = newBody { newBody = .needsFocus }
                     issue = checking ? .safetyCheck : .inputUnavailable
                     guard !checking, let device, frameTime > lastAction else { throw GlideError("Input unavailable.") }
                     if case let .tap(x,y) = action {
